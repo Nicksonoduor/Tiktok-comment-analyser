@@ -1,0 +1,405 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Default-Deny Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Reusable Security Primitives ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(uid) {
+      return isVerifiedUser() && request.auth.uid == uid;
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() && (
+        request.auth.token.email == 'noduor122@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    // --- Validation Blueprints ---
+    function isValidPrivateProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'photoUrl', 'createdAt', 'updatedAt'])
+        && data.uid is string && data.uid == userId && data.uid.size() <= 128
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && (!data.keys().hasAny(['photoUrl']) || (data.photoUrl is string && data.photoUrl.size() <= 512))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUserWorkspace(data, userId) {
+      return data.keys().hasAll([
+          'ownerUid',
+          'extractorFreeLeft',
+          'sentimentFreeLeft',
+          'lyricsFreeLeft',
+          'activeTokenCode',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerUid',
+          'extractorFreeLeft',
+          'sentimentFreeLeft',
+          'lyricsFreeLeft',
+          'activeTokenCode',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.ownerUid is string && data.ownerUid == userId && data.ownerUid.size() <= 128
+        && data.extractorFreeLeft is int && data.extractorFreeLeft >= 0 && data.extractorFreeLeft <= 5
+        && data.sentimentFreeLeft is int && data.sentimentFreeLeft >= 0 && data.sentimentFreeLeft <= 5
+        && data.lyricsFreeLeft is int && data.lyricsFreeLeft >= 0 && data.lyricsFreeLeft <= 5
+        && data.activeTokenCode is string && data.activeTokenCode.size() <= 24
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAccessToken(data) {
+      return data.keys().hasAll([
+          'code',
+          'ownerUid',
+          'claimId',
+          'planId',
+          'planName',
+          'mpesaCode',
+          'creditsTotal',
+          'creditsRemaining',
+          'status',
+          'expiresAtMs',
+          'lastUsedByUid',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'code',
+          'ownerUid',
+          'claimId',
+          'planId',
+          'planName',
+          'mpesaCode',
+          'creditsTotal',
+          'creditsRemaining',
+          'status',
+          'expiresAtMs',
+          'lastUsedByUid',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.code is string && data.code.size() >= 8 && data.code.size() <= 24
+        && data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128
+        && data.claimId is string && data.claimId.size() >= 1 && data.claimId.size() <= 128
+        && data.planId in ['kumi_pack', 'mtaa_pack', 'daily_pro']
+        && data.planName is string && data.planName.size() >= 1 && data.planName.size() <= 80
+        && data.mpesaCode is string && data.mpesaCode.size() == 10
+        && data.creditsTotal is int && data.creditsTotal >= 1 && data.creditsTotal <= 50
+        && data.creditsRemaining is int && data.creditsRemaining >= 0 && data.creditsRemaining <= data.creditsTotal
+        && data.status in ['active', 'pending', 'exhausted', 'revoked']
+        && data.expiresAtMs is number && data.expiresAtMs >= 0
+        && data.lastUsedByUid is string && data.lastUsedByUid.size() <= 128
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMpesaClaim(data) {
+      return data.keys().hasAll([
+          'ownerUid',
+          'ownerEmail',
+          'code',
+          'rawInput',
+          'inputType',
+          'parsedAmount',
+          'expectedAmount',
+          'recipientMatched',
+          'recipientText',
+          'planId',
+          'planLabel',
+          'issuedTokenCode',
+          'status',
+          'note',
+          'riskFlags',
+          'checks',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerUid',
+          'ownerEmail',
+          'code',
+          'rawInput',
+          'inputType',
+          'parsedAmount',
+          'expectedAmount',
+          'recipientMatched',
+          'recipientText',
+          'planId',
+          'planLabel',
+          'issuedTokenCode',
+          'status',
+          'note',
+          'riskFlags',
+          'checks',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128
+        && data.ownerEmail is string && data.ownerEmail.size() >= 3 && data.ownerEmail.size() <= 254
+        && data.code is string && data.code.size() == 10
+        && data.rawInput is string && data.rawInput.size() >= 1 && data.rawInput.size() <= 1000
+        && data.inputType in ['code_only', 'full_statement']
+        && (data.parsedAmount == null || (data.parsedAmount is number && data.parsedAmount >= 0 && data.parsedAmount <= 100000))
+        && data.expectedAmount is number && data.expectedAmount >= 10 && data.expectedAmount <= 50
+        && data.recipientMatched is bool
+        && (data.recipientText == null || (data.recipientText is string && data.recipientText.size() <= 120))
+        && data.planId in ['kumi_pack', 'mtaa_pack', 'daily_pro']
+        && data.planLabel is string && data.planLabel.size() >= 1 && data.planLabel.size() <= 100
+        && data.issuedTokenCode is string && data.issuedTokenCode.size() >= 8 && data.issuedTokenCode.size() <= 24
+        && data.status in ['verified_prototype', 'pending_review', 'flagged']
+        && data.note is string && data.note.size() <= 300
+        && data.riskFlags is list && data.riskFlags.size() <= 10
+        && (data.riskFlags.size() == 0 || data.riskFlags[0] is string)
+        && data.checks is list && data.checks.size() <= 10
+        && (data.checks.size() == 0 || data.checks[0] is string)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSavedReport(data) {
+      return data.keys().hasAll([
+          'ownerUid',
+          'kind',
+          'title',
+          'sourceLabel',
+          'payload',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerUid',
+          'kind',
+          'title',
+          'sourceLabel',
+          'payload',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128
+        && data.kind in ['sentiment', 'lyrics']
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
+        && data.sourceLabel is string && data.sourceLabel.size() <= 160
+        && data.payload is map && data.payload.keys().size() <= 30
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAppConfig(data) {
+      return data.keys().hasAll(['strictCashVerification', 'updatedByUid', 'updatedAt'])
+        && data.keys().hasOnly(['strictCashVerification', 'updatedByUid', 'updatedAt'])
+        && data.strictCashVerification is bool
+        && data.updatedByUid is string && data.updatedByUid.size() <= 128
+        && data.updatedAt is timestamp;
+    }
+
+    // --- Collection Rules ---
+
+    // 1. Isolated PII Profile (Split Collection)
+    match /users/{userId}/private/profile {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if false;
+      allow create: if isValidId(userId)
+        && isOwner(userId)
+        && isValidPrivateProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isOwner(userId)
+        && isValidPrivateProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'displayName', 'photoUrl', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    // 2. User Workspace (5 Free Trials + Linked Token Code)
+    match /userWorkspaces/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserWorkspace(incoming(), userId)
+        && incoming().extractorFreeLeft == 5
+        && incoming().sentimentFreeLeft == 5
+        && incoming().lyricsFreeLeft == 5
+        && incoming().activeTokenCode == ''
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isValidUserWorkspace(incoming(), userId)
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (
+            isOwner(userId)
+            && incoming().extractorFreeLeft <= existing().extractorFreeLeft
+            && incoming().sentimentFreeLeft <= existing().sentimentFreeLeft
+            && incoming().lyricsFreeLeft <= existing().lyricsFreeLeft
+            && (
+              incoming().activeTokenCode == '' ||
+              (isValidId(incoming().activeTokenCode) && exists(/databases/$(database)/documents/accessTokens/$(incoming().activeTokenCode)))
+            )
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'extractorFreeLeft',
+              'sentimentFreeLeft',
+              'lyricsFreeLeft',
+              'activeTokenCode',
+              'updatedAt'
+            ])
+          )
+        );
+      allow delete: if false;
+    }
+
+    // 3. Cross-Device Access Tokens
+    match /accessTokens/{tokenId} {
+      // Single-doc get requires knowing the exact 11-char code; list is strictly owner/admin only
+      allow get: if isValidId(tokenId) && isVerifiedUser();
+      allow list: if isVerifiedUser() && (existing().ownerUid == request.auth.uid || isAdmin());
+      allow create: if isValidId(tokenId)
+        && isVerifiedUser()
+        && isValidAccessToken(incoming())
+        && incoming().code == tokenId
+        && incoming().ownerUid == request.auth.uid
+        && incoming().creditsRemaining == incoming().creditsTotal
+        && incoming().status in ['active', 'pending']
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/mpesaClaims/$(incoming().claimId))
+        && get(/databases/$(database)/documents/mpesaClaims/$(incoming().claimId)).data.ownerUid == request.auth.uid;
+      allow update: if isValidId(tokenId)
+        && isVerifiedUser()
+        && isValidAccessToken(incoming())
+        && incoming().code == existing().code
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().claimId == existing().claimId
+        && incoming().planId == existing().planId
+        && incoming().mpesaCode == existing().mpesaCode
+        && incoming().creditsTotal == existing().creditsTotal
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (
+            isAdmin()
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+          ) ||
+          (
+            // Action: Consume 1 credit on tool use from any signed-in device possessing the token
+            existing().status == 'active'
+            && existing().creditsRemaining > 0
+            && (existing().expiresAtMs == 0 || existing().expiresAtMs > request.time.toMillis())
+            && incoming().creditsRemaining == existing().creditsRemaining - 1
+            && incoming().lastUsedByUid == request.auth.uid
+            && (
+              (incoming().creditsRemaining > 0 && incoming().status == 'active') ||
+              (incoming().creditsRemaining == 0 && incoming().status == 'exhausted')
+            )
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'creditsRemaining',
+              'status',
+              'lastUsedByUid',
+              'updatedAt'
+            ])
+          )
+        );
+      allow delete: if false;
+    }
+
+    // 4. M-Pesa Claims Ledger
+    match /mpesaClaims/{claimId} {
+      allow get: if isValidId(claimId) && isVerifiedUser() && (existing().ownerUid == request.auth.uid || isAdmin());
+      allow list: if isVerifiedUser() && (existing().ownerUid == request.auth.uid || isAdmin());
+      allow create: if isValidId(claimId)
+        && isVerifiedUser()
+        && isValidMpesaClaim(incoming())
+        && incoming().ownerUid == request.auth.uid
+        && incoming().status in ['verified_prototype', 'pending_review']
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(claimId)
+        && isAdmin()
+        && isValidMpesaClaim(incoming())
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'note', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    // 5. Private User Saved Reports & Lyrics
+    match /savedReports/{reportId} {
+      allow get: if isValidId(reportId) && isVerifiedUser() && (existing().ownerUid == request.auth.uid || isAdmin());
+      allow list: if isVerifiedUser() && existing().ownerUid == request.auth.uid;
+      allow create: if isValidId(reportId)
+        && isVerifiedUser()
+        && isValidSavedReport(incoming())
+        && incoming().ownerUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(reportId)
+        && isVerifiedUser()
+        && isValidSavedReport(incoming())
+        && incoming().ownerUid == existing().ownerUid
+        && existing().ownerUid == request.auth.uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'sourceLabel', 'payload', 'updatedAt']);
+      allow delete: if isValidId(reportId)
+        && isVerifiedUser()
+        && existing().ownerUid == request.auth.uid;
+    }
+
+    // 6. Billing Mode Config
+    match /appConfig/{configId} {
+      allow get: if isValidId(configId) && isVerifiedUser();
+      allow list: if false;
+      allow create, update: if isValidId(configId)
+        && isAdmin()
+        && isValidAppConfig(incoming())
+        && incoming().updatedByUid == request.auth.uid
+        && incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    // 7. Admin Markers
+    match /admins/{uid} {
+      allow get: if isValidId(uid) && (isOwner(uid) || isAdmin());
+      allow list, write: if false;
+    }
+  }
+}

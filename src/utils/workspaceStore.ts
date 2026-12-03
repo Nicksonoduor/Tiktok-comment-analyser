@@ -1,0 +1,554 @@
+import type { User } from 'firebase/auth';
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocs,
+  orderBy,
+  query,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  where,
+} from 'firebase/firestore';
+import {
+  ADMIN_EMAIL,
+  db,
+  handleFirestoreError,
+  OperationType,
+} from '../firebase';
+import { PRICING_PLANS } from '../data/sampleKenyanComments';
+import type {
+  AccessTokenRecord,
+  LyricsResult,
+  MpesaTransactionRecord,
+  PlanId,
+  SavedReportRecord,
+  SentimentAnalysisResult,
+  ToolId,
+  UserWorkspaceState,
+} from '../types';
+
+export function isVerifiedAdmin(user: User | null): boolean {
+  if (!user || !user.emailVerified) return false;
+  return (user.email || '').toLowerCase() === ADMIN_EMAIL;
+}
+
+export async function syncUserProfileAndWorkspace(
+  user: User
+): Promise<UserWorkspaceState> {
+  const profilePath = `users/${user.uid}/private/profile`;
+  try {
+    const profileRef = doc(db, 'users', user.uid, 'private', 'profile');
+    const profileSnap = await getDoc(profileRef);
+    const displayName = (user.displayName || user.email || 'Creator').slice(0, 120);
+    const email = (user.email || '').slice(0, 254);
+    const photoUrl = (user.photoURL || '').slice(0, 512);
+
+    if (!profileSnap.exists()) {
+      await setDoc(profileRef, {
+        uid: user.uid,
+        email,
+        displayName,
+        photoUrl,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await updateDoc(profileRef, {
+        email,
+        displayName,
+        photoUrl,
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, profilePath);
+  }
+
+  const wsPath = `userWorkspaces/${user.uid}`;
+  try {
+    const wsRef = doc(db, 'userWorkspaces', user.uid);
+    const wsSnap = await getDoc(wsRef);
+    if (!wsSnap.exists()) {
+      const initial: UserWorkspaceState = {
+        ownerUid: user.uid,
+        extractorFreeLeft: 5,
+        sentimentFreeLeft: 5,
+        lyricsFreeLeft: 5,
+        activeTokenCode: '',
+      };
+      await setDoc(wsRef, {
+        ...initial,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      return initial;
+    }
+    const data = wsSnap.data();
+    return {
+      ownerUid: String(data.ownerUid || user.uid),
+      extractorFreeLeft: Number(data.extractorFreeLeft ?? 5),
+      sentimentFreeLeft: Number(data.sentimentFreeLeft ?? 5),
+      lyricsFreeLeft: Number(data.lyricsFreeLeft ?? 5),
+      activeTokenCode: String(data.activeTokenCode || ''),
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, wsPath);
+  }
+}
+
+export async function fetchAccessTokenByCode(
+  codeRaw: string
+): Promise<AccessTokenRecord | null> {
+  const code = codeRaw.trim().toUpperCase();
+  if (!/^MP-[A-Z0-9]{4}-[A-Z0-9]{4}$/.test(code)) {
+    return null;
+  }
+  const path = `accessTokens/${code}`;
+  try {
+    const snap = await getDoc(doc(db, 'accessTokens', code));
+    if (!snap.exists()) return null;
+    const d = snap.data();
+    return {
+      code: String(d.code),
+      ownerUid: String(d.ownerUid),
+      claimId: String(d.claimId),
+      planId: d.planId as PlanId,
+      planName: String(d.planName),
+      mpesaCode: String(d.mpesaCode),
+      creditsTotal: Number(d.creditsTotal ?? 0),
+      creditsRemaining: Number(d.creditsRemaining ?? 0),
+      status: d.status as AccessTokenRecord['status'],
+      expiresAtMs: Number(d.expiresAtMs ?? 0),
+      lastUsedByUid: String(d.lastUsedByUid || ''),
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, path);
+  }
+}
+
+export function isTokenUsable(token: AccessTokenRecord | null): boolean {
+  if (!token) return false;
+  if (token.status !== 'active') return false;
+  if (token.creditsRemaining <= 0) return false;
+  if (token.expiresAtMs > 0 && token.expiresAtMs <= Date.now()) return false;
+  return true;
+}
+
+export async function linkTokenToWorkspace(
+  uid: string,
+  codeRaw: string
+): Promise<AccessTokenRecord> {
+  const code = codeRaw.trim().toUpperCase();
+  if (!/^MP-[A-Z0-9]{4}-[A-Z0-9]{4}$/.test(code)) {
+    throw new Error('Enter a valid access token format (example: MP-7K9P-4M2X).');
+  }
+  const token = await fetchAccessTokenByCode(code);
+  if (!token) {
+    throw new Error(`Access token ${code} was not found.`);
+  }
+  if (token.status === 'pending') {
+    throw new Error(
+      `Token ${code} is still pending M-Pesa confirmation on 0116343338.`
+    );
+  }
+  if (token.status === 'revoked') {
+    throw new Error(`Token ${code} has been revoked.`);
+  }
+  if (token.creditsRemaining <= 0 || token.status === 'exhausted') {
+    throw new Error(`Token ${code} has 0 credits remaining.`);
+  }
+  if (token.expiresAtMs > 0 && token.expiresAtMs <= Date.now()) {
+    throw new Error(`Day Pass token ${code} has expired.`);
+  }
+
+  const wsPath = `userWorkspaces/${uid}`;
+  try {
+    await updateDoc(doc(db, 'userWorkspaces', uid), {
+      activeTokenCode: token.code,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, wsPath);
+  }
+  return token;
+}
+
+export function canRunToolWithWorkspace(
+  workspace: UserWorkspaceState | null,
+  activeToken: AccessTokenRecord | null,
+  tool: ToolId
+): boolean {
+  if (isTokenUsable(activeToken)) return true;
+  if (!workspace) return false;
+  if (tool === 'extractor') return workspace.extractorFreeLeft > 0;
+  if (tool === 'sentiment') return workspace.sentimentFreeLeft > 0;
+  return workspace.lyricsFreeLeft > 0;
+}
+
+export function getWorkspaceToolLabel(
+  workspace: UserWorkspaceState | null,
+  activeToken: AccessTokenRecord | null,
+  tool: ToolId
+): string {
+  if (isTokenUsable(activeToken) && activeToken) {
+    return `${activeToken.creditsRemaining}/${activeToken.creditsTotal} token`;
+  }
+  if (!workspace) return 'Sign in';
+  const count =
+    tool === 'extractor'
+      ? workspace.extractorFreeLeft
+      : tool === 'sentiment'
+      ? workspace.sentimentFreeLeft
+      : workspace.lyricsFreeLeft;
+  return `${count}/5 free`;
+}
+
+export async function consumeToolCreditOrTrial(
+  uid: string,
+  tool: ToolId,
+  workspace: UserWorkspaceState,
+  activeToken: AccessTokenRecord | null
+): Promise<{
+  workspace: UserWorkspaceState;
+  activeToken: AccessTokenRecord | null;
+}> {
+  if (isTokenUsable(activeToken) && activeToken) {
+    const nextCredits = Math.max(0, activeToken.creditsRemaining - 1);
+    const nextStatus: AccessTokenRecord['status'] =
+      nextCredits > 0 ? 'active' : 'exhausted';
+    const tokenPath = `accessTokens/${activeToken.code}`;
+    try {
+      await updateDoc(doc(db, 'accessTokens', activeToken.code), {
+        creditsRemaining: nextCredits,
+        status: nextStatus,
+        lastUsedByUid: uid,
+        updatedAt: serverTimestamp(),
+      });
+      return {
+        workspace,
+        activeToken: {
+          ...activeToken,
+          creditsRemaining: nextCredits,
+          status: nextStatus,
+          lastUsedByUid: uid,
+        },
+      };
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, tokenPath);
+    }
+  }
+
+  const nextWorkspace: UserWorkspaceState = { ...workspace };
+  if (tool === 'extractor' && nextWorkspace.extractorFreeLeft > 0) {
+    nextWorkspace.extractorFreeLeft -= 1;
+  } else if (tool === 'sentiment' && nextWorkspace.sentimentFreeLeft > 0) {
+    nextWorkspace.sentimentFreeLeft -= 1;
+  } else if (tool === 'lyrics' && nextWorkspace.lyricsFreeLeft > 0) {
+    nextWorkspace.lyricsFreeLeft -= 1;
+  }
+
+  const wsPath = `userWorkspaces/${uid}`;
+  try {
+    await updateDoc(doc(db, 'userWorkspaces', uid), {
+      extractorFreeLeft: nextWorkspace.extractorFreeLeft,
+      sentimentFreeLeft: nextWorkspace.sentimentFreeLeft,
+      lyricsFreeLeft: nextWorkspace.lyricsFreeLeft,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, wsPath);
+  }
+  return { workspace: nextWorkspace, activeToken };
+}
+
+export async function persistMpesaClaimAndToken(params: {
+  user: User;
+  record: MpesaTransactionRecord;
+  issuedTokenCode: string;
+  creditsTotal: number;
+  expiresAtMs: number;
+  unlocked: boolean;
+}): Promise<AccessTokenRecord> {
+  const { user, record, issuedTokenCode, creditsTotal, expiresAtMs, unlocked } =
+    params;
+  const plan = PRICING_PLANS.find((p) => p.id === record.planId);
+  const claimId = record.id.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
+  const claimPath = `mpesaClaims/${claimId}`;
+
+  try {
+    await setDoc(doc(db, 'mpesaClaims', claimId), {
+      ownerUid: user.uid,
+      ownerEmail: (user.email || 'user@example.com').slice(0, 254),
+      code: record.code,
+      rawInput: record.rawInput.slice(0, 1000),
+      inputType: record.inputType,
+      parsedAmount: record.parsedAmount ?? 0,
+      expectedAmount: record.expectedAmount,
+      recipientMatched: Boolean(record.recipientMatched),
+      recipientText: (record.recipientText || '').slice(0, 120),
+      planId: record.planId,
+      planLabel: record.planLabel.slice(0, 100),
+      issuedTokenCode,
+      status: record.status,
+      note: record.note.slice(0, 300),
+      riskFlags: (record.riskFlags || []).slice(0, 10),
+      checks: (record.checks || []).slice(0, 10),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, claimPath);
+  }
+
+  const tokenStatus: AccessTokenRecord['status'] = unlocked
+    ? 'active'
+    : 'pending';
+  const tokenDoc: AccessTokenRecord = {
+    code: issuedTokenCode,
+    ownerUid: user.uid,
+    claimId,
+    planId: record.planId,
+    planName: (plan?.name || record.planLabel).slice(0, 80),
+    mpesaCode: record.code,
+    creditsTotal,
+    creditsRemaining: creditsTotal,
+    status: tokenStatus,
+    expiresAtMs,
+    lastUsedByUid: '',
+  };
+
+  const tokenPath = `accessTokens/${issuedTokenCode}`;
+  try {
+    await setDoc(doc(db, 'accessTokens', issuedTokenCode), {
+      ...tokenDoc,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, tokenPath);
+  }
+
+  if (unlocked) {
+    const wsPath = `userWorkspaces/${user.uid}`;
+    try {
+      await updateDoc(doc(db, 'userWorkspaces', user.uid), {
+        activeTokenCode: issuedTokenCode,
+        updatedAt: serverTimestamp(),
+      });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, wsPath);
+    }
+  }
+
+  return tokenDoc;
+}
+
+export async function fetchUserOrAdminClaims(
+  user: User
+): Promise<MpesaTransactionRecord[]> {
+  const admin = isVerifiedAdmin(user);
+  const path = 'mpesaClaims';
+  try {
+    const q = admin
+      ? query(collection(db, 'mpesaClaims'), orderBy('createdAt', 'desc'))
+      : query(
+          collection(db, 'mpesaClaims'),
+          where('ownerUid', '==', user.uid),
+          orderBy('createdAt', 'desc')
+        );
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => {
+      const data = d.data();
+      const ts = data.createdAt?.toDate ? data.createdAt.toDate() : new Date();
+      return {
+        id: d.id,
+        ownerUid: String(data.ownerUid || ''),
+        ownerEmail: String(data.ownerEmail || ''),
+        code: String(data.code || ''),
+        rawInput: String(data.rawInput || ''),
+        inputType: data.inputType as MpesaTransactionRecord['inputType'],
+        parsedAmount:
+          typeof data.parsedAmount === 'number' ? data.parsedAmount : null,
+        recipientMatched: Boolean(data.recipientMatched),
+        recipientText: data.recipientText ? String(data.recipientText) : null,
+        planId: data.planId as PlanId,
+        planLabel: String(data.planLabel || ''),
+        expectedAmount: Number(data.expectedAmount ?? 0),
+        issuedTokenCode: String(data.issuedTokenCode || ''),
+        status: data.status as MpesaTransactionRecord['status'],
+        createdAt: ts.toISOString(),
+        note: String(data.note || ''),
+        riskFlags: Array.isArray(data.riskFlags) ? data.riskFlags : [],
+        checks: Array.isArray(data.checks) ? data.checks : [],
+      };
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function fetchUserTokens(uid: string): Promise<AccessTokenRecord[]> {
+  const path = 'accessTokens';
+  try {
+    const q = query(
+      collection(db, 'accessTokens'),
+      where('ownerUid', '==', uid),
+      orderBy('createdAt', 'desc')
+    );
+    const snap = await getDocs(q);
+    return snap.docs.map((docSnap) => {
+      const d = docSnap.data();
+      return {
+        code: String(d.code),
+        ownerUid: String(d.ownerUid),
+        claimId: String(d.claimId),
+        planId: d.planId as PlanId,
+        planName: String(d.planName),
+        mpesaCode: String(d.mpesaCode),
+        creditsTotal: Number(d.creditsTotal ?? 0),
+        creditsRemaining: Number(d.creditsRemaining ?? 0),
+        status: d.status as AccessTokenRecord['status'],
+        expiresAtMs: Number(d.expiresAtMs ?? 0),
+        lastUsedByUid: String(d.lastUsedByUid || ''),
+      };
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function adminUpdateClaimAndToken(params: {
+  claimId: string;
+  tokenCode?: string;
+  status: MpesaTransactionRecord['status'];
+}): Promise<void> {
+  const { claimId, tokenCode, status } = params;
+  const note =
+    status === 'flagged'
+      ? 'Flagged as suspicious / cash not received; code and token remain blocked.'
+      : status === 'verified_prototype'
+      ? `Cash confirmed on 0116343338 (NICKSON OKWARO). Token ${tokenCode || ''} active.`
+      : 'Returned to pending check.';
+
+  const claimPath = `mpesaClaims/${claimId}`;
+  try {
+    await updateDoc(doc(db, 'mpesaClaims', claimId), {
+      status,
+      note,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, claimPath);
+  }
+
+  if (tokenCode && /^MP-[A-Z0-9]{4}-[A-Z0-9]{4}$/.test(tokenCode)) {
+    const nextTokenStatus: AccessTokenRecord['status'] =
+      status === 'verified_prototype'
+        ? 'active'
+        : status === 'flagged'
+        ? 'revoked'
+        : 'pending';
+    const tokenPath = `accessTokens/${tokenCode}`;
+    try {
+      await updateDoc(doc(db, 'accessTokens', tokenCode), {
+        status: nextTokenStatus,
+        updatedAt: serverTimestamp(),
+      });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, tokenPath);
+    }
+  }
+}
+
+export async function fetchBillingMode(): Promise<boolean> {
+  const path = 'appConfig/billing';
+  try {
+    const snap = await getDoc(doc(db, 'appConfig', 'billing'));
+    if (!snap.exists()) return false;
+    return Boolean(snap.data().strictCashVerification);
+  } catch {
+    return false;
+  }
+}
+
+export async function setAdminBillingMode(
+  uid: string,
+  strictCashVerification: boolean
+): Promise<void> {
+  const path = 'appConfig/billing';
+  try {
+    await setDoc(doc(db, 'appConfig', 'billing'), {
+      strictCashVerification,
+      updatedByUid: uid,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function saveUserReport(params: {
+  uid: string;
+  kind: 'sentiment' | 'lyrics';
+  title: string;
+  sourceLabel: string;
+  payload: SentimentAnalysisResult | LyricsResult;
+}): Promise<string> {
+  const id = `rep_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+  const path = `savedReports/${id}`;
+  try {
+    await setDoc(doc(db, 'savedReports', id), {
+      ownerUid: params.uid,
+      kind: params.kind,
+      title: params.title.slice(0, 160),
+      sourceLabel: (params.sourceLabel || 'TikTok Thread').slice(0, 160),
+      payload: params.payload,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    return id;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function fetchUserSavedReports(
+  uid: string
+): Promise<SavedReportRecord[]> {
+  const path = 'savedReports';
+  try {
+    const q = query(
+      collection(db, 'savedReports'),
+      where('ownerUid', '==', uid),
+      orderBy('createdAt', 'desc')
+    );
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => {
+      const data = d.data();
+      const ts = data.createdAt?.toDate ? data.createdAt.toDate() : new Date();
+      return {
+        id: d.id,
+        ownerUid: String(data.ownerUid),
+        kind: data.kind as 'sentiment' | 'lyrics',
+        title: String(data.title || 'Saved Output'),
+        sourceLabel: String(data.sourceLabel || ''),
+        payload: data.payload as SentimentAnalysisResult | LyricsResult,
+        createdAtIso: ts.toISOString(),
+      };
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function deleteUserSavedReport(id: string): Promise<void> {
+  const path = `savedReports/${id}`;
+  try {
+    await deleteDoc(doc(db, 'savedReports', id));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}

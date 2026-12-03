@@ -1,0 +1,210 @@
+{
+  "entities": {
+    "UserPrivateProfile": {
+      "title": "UserPrivateProfile",
+      "description": "Isolated PII profile for an authenticated user.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "email": { "type": "string", "format": "email", "maxLength": 254 },
+        "displayName": { "type": "string", "maxLength": 120 },
+        "photoUrl": { "type": "string", "maxLength": 512 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "displayName", "createdAt", "updatedAt"]
+    },
+    "UserWorkspace": {
+      "title": "UserWorkspace",
+      "description": "Per-user 5-trial counters and currently linked cross-device access token.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "extractorFreeLeft": { "type": "integer" },
+        "sentimentFreeLeft": { "type": "integer" },
+        "lyricsFreeLeft": { "type": "integer" },
+        "activeTokenCode": { "type": "string", "maxLength": 24 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerUid",
+        "extractorFreeLeft",
+        "sentimentFreeLeft",
+        "lyricsFreeLeft",
+        "activeTokenCode",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AccessToken": {
+      "title": "AccessToken",
+      "description": "Cross-device redeemable token issued after M-Pesa verification whose credits decrement per tool use.",
+      "type": "object",
+      "properties": {
+        "code": { "type": "string", "minLength": 8, "maxLength": 24 },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "claimId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "planId": {
+          "type": "string",
+          "enum": ["kumi_pack", "mtaa_pack", "daily_pro"]
+        },
+        "planName": { "type": "string", "maxLength": 80 },
+        "mpesaCode": { "type": "string", "minLength": 10, "maxLength": 12 },
+        "creditsTotal": { "type": "integer" },
+        "creditsRemaining": { "type": "integer" },
+        "status": {
+          "type": "string",
+          "enum": ["active", "pending", "exhausted", "revoked"]
+        },
+        "expiresAtMs": { "type": "number" },
+        "lastUsedByUid": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "code",
+        "ownerUid",
+        "claimId",
+        "planId",
+        "planName",
+        "mpesaCode",
+        "creditsTotal",
+        "creditsRemaining",
+        "status",
+        "expiresAtMs",
+        "lastUsedByUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "MpesaClaim": {
+      "title": "MpesaClaim",
+      "description": "Submitted M-Pesa Pochi La Biashara payment proof and anti-scam audit trail.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "ownerEmail": { "type": "string", "format": "email", "maxLength": 254 },
+        "code": { "type": "string", "minLength": 10, "maxLength": 12 },
+        "rawInput": { "type": "string", "maxLength": 1000 },
+        "inputType": {
+          "type": "string",
+          "enum": ["code_only", "full_statement"]
+        },
+        "parsedAmount": { "type": "number" },
+        "expectedAmount": { "type": "number" },
+        "recipientMatched": { "type": "boolean" },
+        "recipientText": { "type": "string", "maxLength": 120 },
+        "planId": {
+          "type": "string",
+          "enum": ["kumi_pack", "mtaa_pack", "daily_pro"]
+        },
+        "planLabel": { "type": "string", "maxLength": 100 },
+        "issuedTokenCode": { "type": "string", "maxLength": 24 },
+        "status": {
+          "type": "string",
+          "enum": ["verified_prototype", "pending_review", "flagged"]
+        },
+        "note": { "type": "string", "maxLength": 300 },
+        "riskFlags": { "type": "array" },
+        "checks": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerUid",
+        "ownerEmail",
+        "code",
+        "rawInput",
+        "inputType",
+        "parsedAmount",
+        "expectedAmount",
+        "recipientMatched",
+        "recipientText",
+        "planId",
+        "planLabel",
+        "issuedTokenCode",
+        "status",
+        "note",
+        "riskFlags",
+        "checks",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SavedReport": {
+      "title": "SavedReport",
+      "description": "Private user-owned saved sentiment report or creative lyrics/poem output.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "kind": { "type": "string", "enum": ["sentiment", "lyrics"] },
+        "title": { "type": "string", "maxLength": 160 },
+        "sourceLabel": { "type": "string", "maxLength": 160 },
+        "payload": { "type": "object" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerUid",
+        "kind",
+        "title",
+        "sourceLabel",
+        "payload",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AppConfig": {
+      "title": "AppConfig",
+      "description": "Admin-controlled billing verification mode settings.",
+      "type": "object",
+      "properties": {
+        "strictCashVerification": { "type": "boolean" },
+        "updatedByUid": { "type": "string", "maxLength": 128 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["strictCashVerification", "updatedByUid", "updatedAt"]
+    },
+    "AdminDoc": {
+      "title": "AdminDoc",
+      "description": "Explicit admin allowlist entry.",
+      "type": "object",
+      "properties": {
+        "email": { "type": "string", "format": "email", "maxLength": 254 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["email", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/private/profile": {
+      "schema": { "$ref": "#/entities/UserPrivateProfile" },
+      "description": "Private PII profile readable and writable only by the owner or admin."
+    },
+    "/userWorkspaces/{userId}": {
+      "schema": { "$ref": "#/entities/UserWorkspace" },
+      "description": "User's personal tool free-trial counters and linked access token code."
+    },
+    "/accessTokens/{tokenId}": {
+      "schema": { "$ref": "#/entities/AccessToken" },
+      "description": "Portable cross-device access tokens keyed by uppercase token code."
+    },
+    "/mpesaClaims/{claimId}": {
+      "schema": { "$ref": "#/entities/MpesaClaim" },
+      "description": "M-Pesa payment claims isolated per ownerUid and reconciled by admin."
+    },
+    "/savedReports/{reportId}": {
+      "schema": { "$ref": "#/entities/SavedReport" },
+      "description": "Saved sentiment analyses and lyrics/poems isolated per ownerUid."
+    },
+    "/appConfig/{configId}": {
+      "schema": { "$ref": "#/entities/AppConfig" },
+      "description": "Global billing mode configuration managed by admin."
+    },
+    "/admins/{uid}": {
+      "schema": { "$ref": "#/entities/AdminDoc" },
+      "description": "Admin authorization markers."
+    }
+  }
+}

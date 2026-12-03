@@ -1,0 +1,6 @@
+{
+  "name": "Maoni Pulse",
+  "description": "Kenyan TikTok comment extractor, Sheng-aware sentiment analysis, creative lyrics studio, and M-Pesa Pochi billing dashboard.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
