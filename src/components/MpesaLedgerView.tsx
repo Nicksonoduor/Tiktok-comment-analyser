@@ -41,15 +41,17 @@ export const MpesaLedgerView: React.FC<MpesaLedgerViewProps> = ({
       <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
         <div>
           <p className="text-xs font-medium text-slate-500">
-            Pochi La Biashara · {POCHI_DETAILS.number} · {POCHI_DETAILS.recipient}
+            {isAdmin
+              ? `Pochi La Biashara · ${POCHI_DETAILS.number} · ${POCHI_DETAILS.recipient}`
+              : 'Private Account Receipts · M-Pesa Pochi Checkout'}
           </p>
           <h1 className="mt-1 text-2xl font-bold tracking-tight text-slate-900">
             {isAdmin ? 'Admin M-Pesa Reconciliation Ledger' : 'My M-Pesa Receipts'}
           </h1>
           <p className="mt-1 max-w-2xl text-sm text-slate-600">
             {isAdmin
-              ? 'Compare submitted M-Pesa claims against your actual 0116343338 Pochi balance, activate access tokens, or block suspicious codes.'
-              : 'Private history of your own M-Pesa Pochi submissions and issued access tokens. You only see your own account receipts.'}
+              ? `Compare submitted M-Pesa claims against your actual ${POCHI_DETAILS.number} Pochi balance, activate access tokens, or block suspicious codes.`
+              : 'Private history of your own M-Pesa submissions and issued access tokens. You only see your own account receipts.'}
           </p>
         </div>
 

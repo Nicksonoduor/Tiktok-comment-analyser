@@ -31,6 +31,14 @@ service cloud.firestore {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
+    function isValidTokenFormat(id) {
+      return id is string && id.matches('^MP-[A-Z0-9]{4}-[A-Z0-9]{4}$');
+    }
+
+    function isValidMpesaCode(code) {
+      return code is string && code.matches('^[A-Z0-9]{10}$');
+    }
+
     function incoming() {
       return request.resource.data;
     }
@@ -110,12 +118,12 @@ service cloud.firestore {
           'createdAt',
           'updatedAt'
         ])
-        && data.code is string && data.code.size() >= 8 && data.code.size() <= 24
+        && isValidTokenFormat(data.code)
         && data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128
         && data.claimId is string && data.claimId.size() >= 1 && data.claimId.size() <= 128
         && data.planId in ['kumi_pack', 'mtaa_pack', 'daily_pro']
         && data.planName is string && data.planName.size() >= 1 && data.planName.size() <= 80
-        && data.mpesaCode is string && data.mpesaCode.size() == 10
+        && isValidMpesaCode(data.mpesaCode)
         && data.creditsTotal is int && data.creditsTotal >= 1 && data.creditsTotal <= 50
         && data.creditsRemaining is int && data.creditsRemaining >= 0 && data.creditsRemaining <= data.creditsTotal
         && data.status in ['active', 'pending', 'exhausted', 'revoked']
@@ -168,7 +176,7 @@ service cloud.firestore {
         ])
         && data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128
         && data.ownerEmail is string && data.ownerEmail.size() >= 3 && data.ownerEmail.size() <= 254
-        && data.code is string && data.code.size() == 10
+        && isValidMpesaCode(data.code)
         && data.rawInput is string && data.rawInput.size() >= 1 && data.rawInput.size() <= 1000
         && data.inputType in ['code_only', 'full_statement']
         && (data.parsedAmount == null || (data.parsedAmount is number && data.parsedAmount >= 0 && data.parsedAmount <= 100000))
@@ -177,7 +185,7 @@ service cloud.firestore {
         && (data.recipientText == null || (data.recipientText is string && data.recipientText.size() <= 120))
         && data.planId in ['kumi_pack', 'mtaa_pack', 'daily_pro']
         && data.planLabel is string && data.planLabel.size() >= 1 && data.planLabel.size() <= 100
-        && data.issuedTokenCode is string && data.issuedTokenCode.size() >= 8 && data.issuedTokenCode.size() <= 24
+        && isValidTokenFormat(data.issuedTokenCode)
         && data.status in ['verified_prototype', 'pending_review', 'flagged']
         && data.note is string && data.note.size() <= 300
         && data.riskFlags is list && data.riskFlags.size() <= 10
@@ -186,6 +194,16 @@ service cloud.firestore {
         && (data.checks.size() == 0 || data.checks[0] is string)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
+    }
+
+    function isValidMpesaCodeLock(data, mpesaCode) {
+      return data.keys().hasAll(['code', 'ownerUid', 'claimId', 'createdAt'])
+        && data.keys().hasOnly(['code', 'ownerUid', 'claimId', 'createdAt'])
+        && isValidMpesaCode(data.code)
+        && data.code == mpesaCode
+        && data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128
+        && data.claimId is string && data.claimId.size() >= 1 && data.claimId.size() <= 128
+        && data.createdAt is timestamp;
     }
 
     function isValidSavedReport(data) {
@@ -242,7 +260,7 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'displayName', 'photoUrl', 'updatedAt']);
-      allow delete: if false;
+      allow delete: if isValidId(userId) && isOwner(userId);
     }
 
     // 2. User Workspace (5 Free Trials + Linked Token Code)
@@ -272,7 +290,7 @@ service cloud.firestore {
             && incoming().lyricsFreeLeft <= existing().lyricsFreeLeft
             && (
               incoming().activeTokenCode == '' ||
-              (isValidId(incoming().activeTokenCode) && exists(/databases/$(database)/documents/accessTokens/$(incoming().activeTokenCode)))
+              (isValidTokenFormat(incoming().activeTokenCode) && exists(/databases/$(database)/documents/accessTokens/$(incoming().activeTokenCode)))
             )
             && incoming().diff(existing()).affectedKeys().hasOnly([
               'extractorFreeLeft',
@@ -287,22 +305,32 @@ service cloud.firestore {
     }
 
     // 3. Cross-Device Access Tokens
+    // Non-admins can only create 'pending' tokens (unless admin approves to 'active', or Prototype Mode disabled explicitly via appConfig/billing)
     match /accessTokens/{tokenId} {
-      // Single-doc get requires knowing the exact 11-char code; list is strictly owner/admin only
-      allow get: if isValidId(tokenId) && isVerifiedUser();
+      allow get: if isValidTokenFormat(tokenId) && isVerifiedUser();
       allow list: if isVerifiedUser() && (existing().ownerUid == request.auth.uid || isAdmin());
-      allow create: if isValidId(tokenId)
+      allow create: if isValidTokenFormat(tokenId)
         && isVerifiedUser()
         && isValidAccessToken(incoming())
         && incoming().code == tokenId
         && incoming().ownerUid == request.auth.uid
         && incoming().creditsRemaining == incoming().creditsTotal
-        && incoming().status in ['active', 'pending']
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
         && exists(/databases/$(database)/documents/mpesaClaims/$(incoming().claimId))
-        && get(/databases/$(database)/documents/mpesaClaims/$(incoming().claimId)).data.ownerUid == request.auth.uid;
-      allow update: if isValidId(tokenId)
+        && get(/databases/$(database)/documents/mpesaClaims/$(incoming().claimId)).data.ownerUid == request.auth.uid
+        && (
+          isAdmin() ||
+          incoming().status == 'pending' ||
+          (
+            incoming().status == 'active'
+            && get(/databases/$(database)/documents/appConfig/billing).data.strictCashVerification == false
+            && get(/databases/$(database)/documents/mpesaClaims/$(incoming().claimId)).data.inputType == 'full_statement'
+            && get(/databases/$(database)/documents/mpesaClaims/$(incoming().claimId)).data.recipientMatched == true
+            && get(/databases/$(database)/documents/mpesaClaims/$(incoming().claimId)).data.riskFlags.size() == 0
+          )
+        );
+      allow update: if isValidTokenFormat(tokenId)
         && isVerifiedUser()
         && isValidAccessToken(incoming())
         && incoming().code == existing().code
@@ -319,7 +347,6 @@ service cloud.firestore {
             && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
           ) ||
           (
-            // Action: Consume 1 credit on tool use from any signed-in device possessing the token
             existing().status == 'active'
             && existing().creditsRemaining > 0
             && (existing().expiresAtMs == 0 || existing().expiresAtMs > request.time.toMillis())
@@ -348,9 +375,19 @@ service cloud.firestore {
         && isVerifiedUser()
         && isValidMpesaClaim(incoming())
         && incoming().ownerUid == request.auth.uid
-        && incoming().status in ['verified_prototype', 'pending_review']
         && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time;
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          incoming().status == 'pending_review' ||
+          (
+            incoming().status == 'verified_prototype'
+            && get(/databases/$(database)/documents/appConfig/billing).data.strictCashVerification == false
+            && incoming().inputType == 'full_statement'
+            && incoming().recipientMatched == true
+            && incoming().riskFlags.size() == 0
+          )
+        );
       allow update: if isValidId(claimId)
         && isAdmin()
         && isValidMpesaClaim(incoming())
@@ -361,7 +398,19 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // 5. Private User Saved Reports & Lyrics
+    // 5. Permanent M-Pesa Code Anti-Replay Lock
+    match /mpesaCodeLocks/{mpesaCode} {
+      allow get: if isValidMpesaCode(mpesaCode) && isVerifiedUser();
+      allow list: if isAdmin();
+      allow create: if isValidMpesaCode(mpesaCode)
+        && isVerifiedUser()
+        && isValidMpesaCodeLock(incoming(), mpesaCode)
+        && incoming().ownerUid == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+
+    // 6. Private User Saved Reports & Lyrics
     match /savedReports/{reportId} {
       allow get: if isValidId(reportId) && isVerifiedUser() && (existing().ownerUid == request.auth.uid || isAdmin());
       allow list: if isVerifiedUser() && existing().ownerUid == request.auth.uid;
@@ -384,7 +433,7 @@ service cloud.firestore {
         && existing().ownerUid == request.auth.uid;
     }
 
-    // 6. Billing Mode Config
+    // 7. Billing Mode Config (Default strict unless admin explicitly turns on Prototype Mode)
     match /appConfig/{configId} {
       allow get: if isValidId(configId) && isVerifiedUser();
       allow list: if false;
@@ -396,7 +445,7 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // 7. Admin Markers
+    // 8. Admin Markers
     match /admins/{uid} {
       allow get: if isValidId(uid) && (isOwner(uid) || isAdmin());
       allow list, write: if false;

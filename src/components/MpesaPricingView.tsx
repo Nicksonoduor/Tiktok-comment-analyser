@@ -19,6 +19,7 @@ import type {
   UserWorkspaceState,
 } from '../types';
 import { POCHI_DETAILS, PRICING_PLANS } from '../data/sampleKenyanComments';
+import { authFetch } from '../utils/authFetch';
 import { getWorkspaceToolLabel, isTokenUsable } from '../utils/workspaceStore';
 
 interface MpesaPricingViewProps {
@@ -26,6 +27,7 @@ interface MpesaPricingViewProps {
   activeToken: AccessTokenRecord | null;
   userTokens: AccessTokenRecord[];
   isSignedIn: boolean;
+  isAdmin?: boolean;
   strictCashVerification: boolean;
   onSubmitMpesaClaim: (params: {
     planId: PlanId;
@@ -47,6 +49,7 @@ export const MpesaPricingView: React.FC<MpesaPricingViewProps> = ({
   activeToken,
   userTokens,
   isSignedIn,
+  isAdmin = false,
   strictCashVerification,
   onSubmitMpesaClaim,
   onRedeemTokenCode,
@@ -80,16 +83,15 @@ export const MpesaPricingView: React.FC<MpesaPricingViewProps> = ({
 
   useEffect(() => {
     const trimmed = mpesaInput.trim();
-    if (!trimmed) {
+    if (!trimmed || !isSignedIn) {
       setParsedPreview(null);
       return;
     }
 
     const timer = setTimeout(async () => {
       try {
-        const resp = await fetch('/api/mpesa/parse-preview', {
+        const resp = await authFetch('/api/mpesa/parse-preview', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ input: trimmed, planId: selectedPlanId }),
         });
         if (resp.ok) {
@@ -102,7 +104,7 @@ export const MpesaPricingView: React.FC<MpesaPricingViewProps> = ({
     }, 180);
 
     return () => clearTimeout(timer);
-  }, [mpesaInput, selectedPlanId]);
+  }, [mpesaInput, selectedPlanId, isSignedIn]);
 
   const handleCopyPhone = async () => {
     await navigator.clipboard.writeText(POCHI_DETAILS.number);
@@ -155,9 +157,8 @@ export const MpesaPricingView: React.FC<MpesaPricingViewProps> = ({
 
     setSubmitting(true);
     try {
-      const resp = await fetch('/api/mpesa/verify', {
+      const resp = await authFetch('/api/mpesa/verify', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           input: mpesaInput.trim(),
           planId: selectedPlanId,
@@ -286,7 +287,9 @@ export const MpesaPricingView: React.FC<MpesaPricingViewProps> = ({
                 Your Account Allowance
               </h2>
               <p className="text-xs text-slate-500">
-                {tokenActive && activeToken
+                {isAdmin
+                  ? 'Owner account active — unlimited runs across all tools with no token deductions'
+                  : tokenActive && activeToken
                   ? `Active Token ${activeToken.code} (${activeToken.planName}) — ${activeToken.creditsRemaining} of ${activeToken.creditsTotal} credits remaining`
                   : isSignedIn
                   ? '5 free runs per tool synced privately to your Google account'
@@ -313,19 +316,19 @@ export const MpesaPricingView: React.FC<MpesaPricingViewProps> = ({
             <div className="border border-slate-200 rounded-lg p-3.5">
               <div className="text-xs text-slate-500">01. Comment Extractor</div>
               <div className="mt-1 text-base font-semibold font-mono tabular-nums text-slate-900">
-                {getWorkspaceToolLabel(workspace, activeToken, 'extractor')}
+                {getWorkspaceToolLabel(workspace, activeToken, 'extractor', isAdmin)}
               </div>
             </div>
             <div className="border border-slate-200 rounded-lg p-3.5">
               <div className="text-xs text-slate-500">02. Sentiment &amp; Plan</div>
               <div className="mt-1 text-base font-semibold font-mono tabular-nums text-slate-900">
-                {getWorkspaceToolLabel(workspace, activeToken, 'sentiment')}
+                {getWorkspaceToolLabel(workspace, activeToken, 'sentiment', isAdmin)}
               </div>
             </div>
             <div className="border border-slate-200 rounded-lg p-3.5">
               <div className="text-xs text-slate-500">03. Lyrics &amp; Poems</div>
               <div className="mt-1 text-base font-semibold font-mono tabular-nums text-slate-900">
-                {getWorkspaceToolLabel(workspace, activeToken, 'lyrics')}
+                {getWorkspaceToolLabel(workspace, activeToken, 'lyrics', isAdmin)}
               </div>
             </div>
           </div>
@@ -463,55 +466,75 @@ export const MpesaPricingView: React.FC<MpesaPricingViewProps> = ({
               Pay KES {selectedPlan.priceKes} to Receive Your Token
             </h2>
 
-            <div className="bg-slate-50 border border-slate-200 rounded-lg p-4 space-y-3">
-              <div className="flex items-center justify-between gap-2">
-                <div>
-                  <div className="text-xs text-slate-500">Pochi Phone Number</div>
-                  <div className="text-lg font-bold font-mono tabular-nums text-slate-900">
-                    {POCHI_DETAILS.number}
+            {isSignedIn ? (
+              <>
+                <div className="bg-slate-50 border border-slate-200 rounded-lg p-4 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <div>
+                      <div className="text-xs text-slate-500">Pochi Phone Number</div>
+                      <div className="text-lg font-bold font-mono tabular-nums text-slate-900">
+                        {POCHI_DETAILS.number}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleCopyPhone}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-md hover:bg-slate-100 whitespace-nowrap shrink-0"
+                    >
+                      {copiedPhone ? (
+                        <>
+                          <Check className="w-3.5 h-3.5 text-teal-700" />
+                          Copied
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="w-3.5 h-3.5" />
+                          Copy Number
+                        </>
+                      )}
+                    </button>
+                  </div>
+
+                  <div className="border-t border-slate-200 pt-2.5 flex items-center justify-between text-xs">
+                    <span className="text-slate-500">Account Name</span>
+                    <span className="font-semibold text-slate-900">
+                      {POCHI_DETAILS.recipient}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="text-slate-500">Exact Amount</span>
+                    <span className="font-semibold font-mono tabular-nums text-teal-700">
+                      KES {selectedPlan.priceKes} ({selectedPlan.tokenCredits} credits)
+                    </span>
                   </div>
                 </div>
+
+                <ol className="space-y-1.5 text-xs text-slate-600 list-decimal list-inside">
+                  <li>Open M-Pesa → Lipa na M-Pesa → Pochi La Biashara.</li>
+                  <li>
+                    Send <span className="font-mono font-medium text-slate-900">KES {selectedPlan.priceKes}</span> to{' '}
+                    <span className="font-mono font-medium text-slate-900">{POCHI_DETAILS.number}</span> ({POCHI_DETAILS.recipient}).
+                  </li>
+                  <li>Paste your 10-character code or full M-Pesa confirmation SMS to claim your portable <span className="font-mono text-slate-900">MP-...</span> token.</li>
+                </ol>
+              </>
+            ) : (
+              <div className="bg-slate-50 border border-slate-200 rounded-lg p-4 space-y-3 text-xs text-slate-600">
+                <p className="font-medium text-slate-900">
+                  Sign in with Google to reveal Pochi La Biashara payment details
+                </p>
+                <p>
+                  For privacy and anti-fraud protection, checkout payment details and token issuance are displayed only inside signed-in sessions.
+                </p>
                 <button
                   type="button"
-                  onClick={handleCopyPhone}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-md hover:bg-slate-100 whitespace-nowrap shrink-0"
+                  onClick={onRequestSignIn}
+                  className="min-h-[40px] px-4 py-2 text-xs font-semibold text-white bg-[#0B0B0F] rounded-lg hover:bg-slate-800"
                 >
-                  {copiedPhone ? (
-                    <>
-                      <Check className="w-3.5 h-3.5 text-teal-700" />
-                      Copied
-                    </>
-                  ) : (
-                    <>
-                      <Copy className="w-3.5 h-3.5" />
-                      Copy Number
-                    </>
-                  )}
+                  Continue with Google
                 </button>
               </div>
-
-              <div className="border-t border-slate-200 pt-2.5 flex items-center justify-between text-xs">
-                <span className="text-slate-500">Account Name</span>
-                <span className="font-semibold text-slate-900">
-                  {POCHI_DETAILS.recipient}
-                </span>
-              </div>
-              <div className="flex items-center justify-between text-xs">
-                <span className="text-slate-500">Exact Amount</span>
-                <span className="font-semibold font-mono tabular-nums text-teal-700">
-                  KES {selectedPlan.priceKes} ({selectedPlan.tokenCredits} credits)
-                </span>
-              </div>
-            </div>
-
-            <ol className="space-y-1.5 text-xs text-slate-600 list-decimal list-inside">
-              <li>Open M-Pesa → Lipa na M-Pesa → Pochi La Biashara.</li>
-              <li>
-                Send <span className="font-mono font-medium text-slate-900">KES {selectedPlan.priceKes}</span> to{' '}
-                <span className="font-mono font-medium text-slate-900">{POCHI_DETAILS.number}</span> ({POCHI_DETAILS.recipient}).
-              </li>
-              <li>Paste your 10-character code or full M-Pesa confirmation SMS to get your portable <span className="font-mono text-slate-900">MP-...</span> token.</li>
-            </ol>
+            )}
 
             <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-600 flex items-start gap-2">
               <ShieldCheck className="w-4 h-4 text-teal-700 shrink-0 mt-0.5" />

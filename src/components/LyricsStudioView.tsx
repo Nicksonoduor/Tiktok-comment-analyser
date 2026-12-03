@@ -16,6 +16,8 @@ import type {
   LyricStyle,
   LyricsResult,
 } from '../types';
+import { authFetch, parseApiResponse } from '../utils/authFetch';
+import { maskCommentHandles } from '../utils/workspaceStore';
 import { downloadLyricsText } from '../utils/exports';
 import { downloadLyricsPdf, LYRIC_PDF_TEMPLATES } from '../utils/pdfTemplates';
 
@@ -25,6 +27,8 @@ interface LyricsStudioViewProps {
   remainingLabel: string;
   canRun: boolean;
   isSignedIn: boolean;
+  anonymizeHandles: boolean;
+  onToggleAnonymize: (next: boolean) => void;
   result: LyricsResult | null;
   onResult: (res: LyricsResult) => void;
   onConsumeTrial: () => Promise<void> | void;
@@ -48,6 +52,8 @@ export const LyricsStudioView: React.FC<LyricsStudioViewProps> = ({
   remainingLabel,
   canRun,
   isSignedIn,
+  anonymizeHandles,
+  onToggleAnonymize,
   result,
   onResult,
   onConsumeTrial,
@@ -60,7 +66,9 @@ export const LyricsStudioView: React.FC<LyricsStudioViewProps> = ({
   const [style, setStyle] = useState<LyricStyle>('arbantone');
   const [mood, setMood] = useState('');
   const [loading, setLoading] = useState(false);
+  const [retryingNote, setRetryingNote] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [needsFullTab, setNeedsFullTab] = useState(false);
   const [copied, setCopied] = useState(false);
   const [saving, setSaving] = useState(false);
   const [savedFlag, setSavedFlag] = useState(false);
@@ -69,6 +77,8 @@ export const LyricsStudioView: React.FC<LyricsStudioViewProps> = ({
 
   const handleGenerate = async () => {
     setErrorMsg(null);
+    setNeedsFullTab(false);
+    setRetryingNote(null);
     if (!isSignedIn) {
       onRequestSignIn();
       return;
@@ -85,29 +95,63 @@ export const LyricsStudioView: React.FC<LyricsStudioViewProps> = ({
     setLoading(true);
     setSavedFlag(false);
     try {
-      const resp = await fetch('/api/analyze/lyrics', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          comments,
-          format,
-          style,
-          mood: mood.trim(),
-        }),
-      });
-      const rawText = await resp.text();
-      let data: Record<string, unknown> = {};
-      try {
-        data = rawText ? (JSON.parse(rawText) as Record<string, unknown>) : {};
-      } catch {
-        data = {};
+      const payloadComments = anonymizeHandles
+        ? maskCommentHandles(comments)
+        : comments;
+
+      const callLyrics = async () => {
+        const resp = await authFetch('/api/analyze/lyrics', {
+          method: 'POST',
+          body: JSON.stringify({
+            comments: payloadComments,
+            format,
+            style,
+            mood: mood.trim(),
+          }),
+        });
+        const parsed = await parseApiResponse(resp);
+        return { resp, ...parsed };
+      };
+
+      let resultPayload = await callLyrics();
+      if (
+        !resultPayload.resp.ok &&
+        (resultPayload.resp.status === 503 || resultPayload.resp.status === 504)
+      ) {
+        setRetryingNote('Free-tier AI momentarily busy — retrying once automatically...');
+        await new Promise((r) => setTimeout(r, 2500));
+        resultPayload = await callLyrics();
       }
-      if (!resp.ok || !data || !Array.isArray(data.stanzas)) {
-        setErrorMsg(
-          typeof data.error === 'string'
-            ? data.error
-            : `Unexpected response (HTTP ${resp.status}). Please retry in a few seconds.`
-        );
+
+      const {
+        resp,
+        data,
+        rawText,
+        contentType,
+        parseFailed,
+        isCookieCheckRedirect,
+        isHtmlResponse,
+      } = resultPayload;
+
+      if (!resp.ok || parseFailed || !data || !Array.isArray(data.stanzas)) {
+        if (typeof data.error === 'string' && data.error) {
+          setErrorMsg(data.error);
+        } else if (isCookieCheckRedirect) {
+          setNeedsFullTab(true);
+          setErrorMsg(
+            'Your browser blocked or expired the preview iframe session cookie (__cookie_check). Open the app in its own full browser tab (or republish the live app link) so API requests reach the server.'
+          );
+        } else if (isHtmlResponse) {
+          setNeedsFullTab(true);
+          setErrorMsg(
+            `Server returned an HTML page instead of JSON (HTTP ${resp.status}). Refresh the page or open in a full browser tab.`
+          );
+        } else {
+          const snippet = rawText.replace(/\s+/g, ' ').trim().slice(0, 120);
+          setErrorMsg(
+            `Unexpected response (HTTP ${resp.status}${contentType ? ` · ${contentType}` : ''})${snippet ? `: ${snippet}` : ''}. Please retry in a few seconds.`
+          );
+        }
         return;
       }
       onResult(data as unknown as LyricsResult);
@@ -120,6 +164,7 @@ export const LyricsStudioView: React.FC<LyricsStudioViewProps> = ({
           : 'Connection interrupted generating creative output. Please retry.'
       );
     } finally {
+      setRetryingNote(null);
       setLoading(false);
     }
   };
@@ -281,7 +326,7 @@ export const LyricsStudioView: React.FC<LyricsStudioViewProps> = ({
         </div>
 
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
-          <div className="lg:col-span-8">
+          <div className="lg:col-span-6">
             <label
               htmlFor="lyric-mood"
               className="block text-xs font-medium text-slate-700 mb-1.5"
@@ -296,6 +341,20 @@ export const LyricsStudioView: React.FC<LyricsStudioViewProps> = ({
               placeholder="e.g. Playful reply to people asking for discounts before payday"
               className="w-full px-3.5 py-2.5 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#FE2C55]/20 focus:border-[#FE2C55]"
             />
+          </div>
+
+          <div className="lg:col-span-2 flex items-end">
+            <button
+              type="button"
+              onClick={() => onToggleAnonymize(!anonymizeHandles)}
+              className={`w-full min-h-[44px] px-3 py-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 ${
+                anonymizeHandles
+                  ? 'bg-[#0B0B0F] text-[#25F4EE] border-[#0B0B0F]'
+                  : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+              }`}
+            >
+              {anonymizeHandles ? 'ODPC Mask: ON' : 'Mask @handles'}
+            </button>
           </div>
 
           <div className="lg:col-span-4 flex items-end">
@@ -317,7 +376,7 @@ export const LyricsStudioView: React.FC<LyricsStudioViewProps> = ({
                 {loading ? (
                   <>
                     <Loader2 className="w-4 h-4 animate-spin" />
-                    Writing Piece...
+                    {retryingNote ? 'Retrying...' : 'Writing Piece...'}
                   </>
                 ) : !isSignedIn ? (
                   'Sign In to Generate'
@@ -336,10 +395,29 @@ export const LyricsStudioView: React.FC<LyricsStudioViewProps> = ({
           </div>
         </div>
 
+        {retryingNote && (
+          <div className="flex items-center gap-2 p-3 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-700">
+            <Loader2 className="w-3.5 h-3.5 animate-spin text-[#0B0B0F] shrink-0" />
+            <span>{retryingNote}</span>
+          </div>
+        )}
+
         {errorMsg && (
-          <div className="flex items-start gap-2.5 p-3.5 bg-rose-50 border border-rose-200 rounded-lg text-xs text-rose-900">
-            <AlertCircle className="w-4 h-4 text-[#FE2C55] shrink-0 mt-0.5" />
-            <span>{errorMsg}</span>
+          <div className="flex flex-col gap-2 p-3.5 bg-rose-50 border border-rose-200 rounded-lg text-xs text-rose-900 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex items-start gap-2.5">
+              <AlertCircle className="w-4 h-4 text-[#FE2C55] shrink-0 mt-0.5" />
+              <span>{errorMsg}</span>
+            </div>
+            {needsFullTab && typeof window !== 'undefined' && (
+              <a
+                href={window.location.href}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="px-3 py-1.5 text-xs font-semibold text-white bg-[#0B0B0F] rounded-md hover:bg-slate-800 whitespace-nowrap shrink-0 self-start sm:self-auto"
+              >
+                Open in Full Tab
+              </a>
+            )}
           </div>
         )}
       </div>

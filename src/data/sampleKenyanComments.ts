@@ -2,7 +2,7 @@ import type { CommentItem, PlanDefinition } from '../types';
 
 export const POCHI_DETAILS = {
   number: '0116343338',
-  recipient: 'NICKSON OKWARO',
+  recipient: 'NICKSON',
   method: 'M-Pesa Pochi La Biashara',
 };
 
@@ -79,4 +79,4 @@ export const SAMPLE_KENYAN_COMMENTS: CommentItem[] = [
 ];
 
 export const SAMPLE_MPESA_SMS =
-  'UBK74X9M2P Confirmed. Ksh25.00 sent to NICKSON OKWARO 0116343338 on 3/12/26 at 2:18 PM. New M-PESA balance is Ksh2,450.00. Transaction cost, Ksh0.00.';
+  'UBK74X9M2P Confirmed. Ksh25.00 sent to NICKSON 0116343338 on 3/12/26 at 2:18 PM. New M-PESA balance is Ksh2,450.00. Transaction cost, Ksh0.00.';

@@ -1,7 +1,8 @@
-import express from 'express';
+import express, { type NextFunction, type Request, type Response as ExpressResponse } from 'express';
 import dotenv from 'dotenv';
 import fs from 'fs';
 import path from 'path';
+import crypto from 'crypto';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import type {
@@ -20,7 +21,198 @@ const __dirname = path.dirname(__filename);
 
 const PORT = 3000;
 const POCHI_NUMBER = '0116343338';
-const POCHI_RECIPIENT = 'NICKSON OKWARO';
+const POCHI_RECIPIENT = 'NICKSON';
+const ADMIN_EMAIL = 'noduor122@gmail.com';
+
+const FIREBASE_PROJECT_ID = (() => {
+  try {
+    const cfgPath = path.resolve(__dirname, 'firebase-applet-config.json');
+    const raw = fs.readFileSync(cfgPath, 'utf8');
+    const parsed = JSON.parse(raw) as { projectId?: string };
+    return parsed.projectId || 'nomadic-team-hg33w';
+  } catch {
+    return 'nomadic-team-hg33w';
+  }
+})();
+
+interface VerifiedFirebaseUser {
+  uid: string;
+  email: string;
+  emailVerified: boolean;
+}
+
+interface AuthenticatedRequest extends Request {
+  authUser?: VerifiedFirebaseUser;
+}
+
+let cachedCerts: Record<string, string> = {};
+let certsExpiresAt = 0;
+
+async function getFirebasePublicCerts(): Promise<Record<string, string>> {
+  if (Date.now() < certsExpiresAt && Object.keys(cachedCerts).length > 0) {
+    return cachedCerts;
+  }
+  const resp = await fetch(
+    'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com'
+  );
+  if (!resp.ok) {
+    throw new Error('Could not fetch Google Firebase verification certificates.');
+  }
+  const cacheControl = resp.headers.get('cache-control') || '';
+  const maxAgeMatch = cacheControl.match(/max-age=(\d+)/i);
+  const maxAgeSec = maxAgeMatch ? Number(maxAgeMatch[1]) : 3600;
+  cachedCerts = (await resp.json()) as Record<string, string>;
+  certsExpiresAt = Date.now() + Math.max(300, maxAgeSec) * 1000;
+  return cachedCerts;
+}
+
+function decodeBase64UrlJson<T>(segment: string): T {
+  const padded = segment.replace(/-/g, '+').replace(/_/g, '/');
+  const jsonStr = Buffer.from(padded, 'base64').toString('utf8');
+  return JSON.parse(jsonStr) as T;
+}
+
+async function verifyFirebaseIdToken(token: string): Promise<VerifiedFirebaseUser> {
+  const parts = token.split('.');
+  if (parts.length !== 3) {
+    throw new Error('Malformed authentication token.');
+  }
+  const [headerSeg, payloadSeg, sigSeg] = parts;
+  const header = decodeBase64UrlJson<{ alg?: string; kid?: string }>(headerSeg);
+  const payload = decodeBase64UrlJson<{
+    aud?: string;
+    iss?: string;
+    sub?: string;
+    exp?: number;
+    iat?: number;
+    email?: string;
+    email_verified?: boolean;
+  }>(payloadSeg);
+
+  if (header.alg !== 'RS256' || !header.kid) {
+    throw new Error('Unsupported token algorithm.');
+  }
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (payload.aud !== FIREBASE_PROJECT_ID) {
+    throw new Error('Token audience mismatch.');
+  }
+  if (payload.iss !== `https://securetoken.google.com/${FIREBASE_PROJECT_ID}`) {
+    throw new Error('Token issuer mismatch.');
+  }
+  if (!payload.sub || typeof payload.sub !== 'string') {
+    throw new Error('Missing user subject.');
+  }
+  if (!payload.exp || payload.exp <= nowSec) {
+    throw new Error('Session expired. Please sign in again.');
+  }
+  if (payload.iat && payload.iat > nowSec + 120) {
+    throw new Error('Token issued-at timestamp invalid.');
+  }
+  if (!payload.email_verified) {
+    throw new Error('Verified email required.');
+  }
+
+  const certs = await getFirebasePublicCerts();
+  const cert = certs[header.kid];
+  if (!cert) {
+    certsExpiresAt = 0;
+    const refreshed = await getFirebasePublicCerts();
+    if (!refreshed[header.kid]) {
+      throw new Error('Unknown signing key.');
+    }
+    const sigBuf = Buffer.from(sigSeg.replace(/-/g, '+').replace(/_/g, '/'), 'base64');
+    const valid = crypto
+      .createVerify('RSA-SHA256')
+      .update(`${headerSeg}.${payloadSeg}`)
+      .verify(refreshed[header.kid], sigBuf);
+    if (!valid) throw new Error('Invalid token signature.');
+  } else {
+    const sigBuf = Buffer.from(sigSeg.replace(/-/g, '+').replace(/_/g, '/'), 'base64');
+    const valid = crypto
+      .createVerify('RSA-SHA256')
+      .update(`${headerSeg}.${payloadSeg}`)
+      .verify(cert, sigBuf);
+    if (!valid) throw new Error('Invalid token signature.');
+  }
+
+  return {
+    uid: payload.sub,
+    email: String(payload.email || '').toLowerCase(),
+    emailVerified: Boolean(payload.email_verified),
+  };
+}
+
+async function requireVerifiedUser(
+  req: AuthenticatedRequest,
+  res: ExpressResponse,
+  next: NextFunction
+): Promise<void> {
+  try {
+    const authHeader = String(req.headers.authorization || '');
+    const match = authHeader.match(/^Bearer\s+(.+)$/i);
+    if (!match) {
+      res.status(401).json({ error: 'Please sign in with Google to use this tool.' });
+      return;
+    }
+    req.authUser = await verifyFirebaseIdToken(match[1].trim());
+    next();
+  } catch (err) {
+    res.status(401).json({
+      error: err instanceof Error ? err.message : 'Authentication required.',
+    });
+  }
+}
+
+function requireAdminUser(
+  req: AuthenticatedRequest,
+  res: ExpressResponse,
+  next: NextFunction
+): void {
+  void requireVerifiedUser(req, res, () => {
+    if (!req.authUser || !req.authUser.emailVerified || req.authUser.email !== ADMIN_EMAIL) {
+      res.status(403).json({ error: 'Admin permission required.' });
+      return;
+    }
+    next();
+  });
+}
+
+function createRateLimiter(options: {
+  windowMs: number;
+  maxRequests: number;
+  keyPrefix: string;
+}) {
+  const buckets = new Map<string, { count: number; resetAt: number }>();
+  return (req: AuthenticatedRequest, res: ExpressResponse, next: NextFunction): void => {
+    if (req.authUser?.emailVerified && req.authUser.email === ADMIN_EMAIL) {
+      next();
+      return;
+    }
+    const actor = req.authUser?.uid || req.ip || 'anon';
+    const key = `${options.keyPrefix}:${actor}`;
+    const now = Date.now();
+    const existing = buckets.get(key);
+    if (!existing || existing.resetAt <= now) {
+      buckets.set(key, { count: 1, resetAt: now + options.windowMs });
+      if (buckets.size > 2000) {
+        for (const [k, v] of buckets.entries()) {
+          if (v.resetAt <= now) buckets.delete(k);
+        }
+      }
+      next();
+      return;
+    }
+    if (existing.count >= options.maxRequests) {
+      const waitSec = Math.max(1, Math.ceil((existing.resetAt - now) / 1000));
+      res.status(429).json({
+        error: `Rate limit reached for safety. Please wait ${waitSec}s before trying again.`,
+      });
+      return;
+    }
+    existing.count += 1;
+    next();
+  };
+}
 
 const PLAN_PRICES: Record<
   PlanId,
@@ -61,7 +253,7 @@ interface PersistedLedgerState {
   records: MpesaTransactionRecord[];
 }
 
-let strictCashVerification = false;
+let strictCashVerification = true;
 const mpesaLedger: MpesaTransactionRecord[] = [];
 const usedCodes = new Set<string>();
 
@@ -70,7 +262,10 @@ function loadLedgerFromDisk(): void {
     if (!fs.existsSync(LEDGER_FILE)) return;
     const raw = fs.readFileSync(LEDGER_FILE, 'utf8');
     const parsed = JSON.parse(raw) as Partial<PersistedLedgerState>;
-    strictCashVerification = Boolean(parsed.strictCashVerification);
+    strictCashVerification =
+      typeof parsed.strictCashVerification === 'boolean'
+        ? parsed.strictCashVerification
+        : true;
     if (Array.isArray(parsed.records)) {
       mpesaLedger.splice(0, mpesaLedger.length, ...parsed.records);
       usedCodes.clear();
@@ -117,6 +312,62 @@ function getGeminiClient(): GoogleGenAI {
   });
 }
 
+const AI_CACHE_TTL_MS = 30 * 60 * 1000;
+const aiResponseCache = new Map<string, { value: unknown; expiresAt: number }>();
+
+function getCachedAiResponse<T>(key: string): T | null {
+  const hit = aiResponseCache.get(key);
+  if (!hit) return null;
+  if (Date.now() > hit.expiresAt) {
+    aiResponseCache.delete(key);
+    return null;
+  }
+  return hit.value as T;
+}
+
+function setCachedAiResponse(key: string, value: unknown): void {
+  if (aiResponseCache.size >= 150) {
+    const now = Date.now();
+    for (const [k, v] of aiResponseCache.entries()) {
+      if (v.expiresAt <= now) aiResponseCache.delete(k);
+    }
+    if (aiResponseCache.size >= 150) {
+      const oldestKey = aiResponseCache.keys().next().value;
+      if (oldestKey) aiResponseCache.delete(oldestKey);
+    }
+  }
+  aiResponseCache.set(key, { value, expiresAt: Date.now() + AI_CACHE_TTL_MS });
+}
+
+function buildCacheKey(prefix: string, payload: unknown): string {
+  const digest = crypto
+    .createHash('sha256')
+    .update(JSON.stringify(payload))
+    .digest('hex')
+    .slice(0, 24);
+  return `${prefix}:${digest}`;
+}
+
+function selectHighSignalComments(comments: CommentItem[], limit: number): CommentItem[] {
+  if (comments.length <= limit) return comments;
+  const indexed = comments.map((c, idx) => ({
+    c,
+    idx,
+    score: Number(c.likes || 0) * 2 + Number(c.replyCount || 0) * 5 + (c.text?.length || 0) * 0.05,
+  }));
+  const top = [...indexed]
+    .sort((a, b) => b.score - a.score)
+    .slice(0, limit)
+    .sort((a, b) => a.idx - b.idx)
+    .map((x) => x.c);
+  return top;
+}
+
+function isTimeoutError(err: unknown): boolean {
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  return msg.includes('timeout') || msg.includes('timed out') || msg.includes('aborted');
+}
+
 function isTransientCapacityError(err: unknown): boolean {
   const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
   return (
@@ -124,39 +375,63 @@ function isTransientCapacityError(err: unknown): boolean {
     msg.includes('unavailable') ||
     msg.includes('high demand') ||
     msg.includes('overloaded') ||
-    msg.includes('timeout') ||
-    msg.includes('econnreset')
+    msg.includes('econnreset') ||
+    msg.includes('fetch failed')
+  );
+}
+
+function isRateLimitError(err: unknown): boolean {
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  return msg.includes('429') || msg.includes('resource_exhausted');
+}
+
+function isAuthOrKeyError(err: unknown): boolean {
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  return (
+    msg.includes('api_key_invalid') ||
+    msg.includes('invalid api key') ||
+    msg.includes('permission_denied') ||
+    msg.includes('401') ||
+    msg.includes('403') ||
+    msg.includes('gemini_api_key is missing') ||
+    msg.includes('no ai api key configured')
   );
 }
 
 function formatGeminiError(err: unknown): { status: number; message: string } {
   const raw = err instanceof Error ? err.message : String(err);
-  const lower = raw.toLowerCase();
 
+  if (isAuthOrKeyError(err)) {
+    return {
+      status: 403,
+      message:
+        'AI API key missing or unauthorized. Configure GROQ_API_KEY (or GEMINI_API_KEY) in Settings > Secrets.',
+    };
+  }
+  if (isTimeoutError(err)) {
+    return {
+      status: 504,
+      message:
+        'The AI model took too long to finish this thread (timeout). Try fewer comments or retry—your credit was not deducted.',
+    };
+  }
+  if (isRateLimitError(err)) {
+    return {
+      status: 429,
+      message:
+        'Free-tier rate limit reached for this minute. Wait ~30 seconds before retrying—your credit was not deducted.',
+    };
+  }
   if (isTransientCapacityError(err)) {
     return {
       status: 503,
       message:
-        'The AI service is temporarily busy due to high demand. Your free trial run was not deducted—please try again in a few seconds.',
-    };
-  }
-  if (lower.includes('429') || lower.includes('resource_exhausted')) {
-    return {
-      status: 429,
-      message:
-        'Rate limit reached for the current API key. Wait a minute before retrying, or attach a billing-enabled key in Settings > Secrets for higher limits.',
-    };
-  }
-  if (lower.includes('api_key_invalid') || lower.includes('permission_denied') || lower.includes('403')) {
-    return {
-      status: 403,
-      message:
-        'The attached API key could not be authorized. Please check your key in Settings > Secrets.',
+        'AI service returned temporary 503 high-demand load. Your credit was not deducted—please retry in a few seconds.',
     };
   }
   return {
     status: 500,
-    message: 'AI processing failed unexpectedly. Please try again.',
+    message: `AI processing error: ${raw.slice(0, 140)}`,
   };
 }
 
@@ -174,30 +449,135 @@ async function withTimeout<T>(promise: Promise<T>, ms: number, label: string): P
   }
 }
 
-function isRateLimitError(err: unknown): boolean {
-  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
-  return msg.includes('429') || msg.includes('resource_exhausted');
+function shouldTryNextAttempt(err: unknown): boolean {
+  return !isAuthOrKeyError(err);
 }
 
-function shouldTryNextAttempt(err: unknown): boolean {
-  return isTransientCapacityError(err) || isRateLimitError(err);
+async function callGroqJson(params: {
+  contents: string;
+  systemInstruction: string;
+  jsonFormatHint: string;
+}): Promise<string> {
+  const groqKey = (process.env.GROQ_API_KEY || '').trim();
+  if (!groqKey) {
+    throw new Error('GROQ_NOT_CONFIGURED');
+  }
+
+  const groqModels: Array<{ model: string; timeoutMs: number }> = [
+    { model: 'llama-3.3-70b-versatile', timeoutMs: 24000 },
+    { model: 'llama-3.1-8b-instant', timeoutMs: 20000 },
+  ];
+
+  let lastErr: unknown;
+  for (let i = 0; i < groqModels.length; i++) {
+    const { model, timeoutMs } = groqModels[i];
+    const started = Date.now();
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const resp = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+        method: 'POST',
+        signal: controller.signal,
+        headers: {
+          Authorization: `Bearer ${groqKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          model,
+          temperature: 0.25,
+          response_format: { type: 'json_object' },
+          messages: [
+            {
+              role: 'system',
+              content: `${params.systemInstruction}\n\nRespond ONLY with a single valid JSON object matching this exact structure (all keys required):\n${params.jsonFormatHint}`,
+            },
+            {
+              role: 'user',
+              content: params.contents,
+            },
+          ],
+        }),
+      });
+
+      const bodyText = await resp.text();
+      if (!resp.ok) {
+        let errDetail = bodyText.slice(0, 220);
+        try {
+          const parsedErr = JSON.parse(bodyText) as { error?: { message?: string } };
+          if (parsedErr.error?.message) errDetail = parsedErr.error.message;
+        } catch {
+          // keep slice
+        }
+        throw new Error(`Groq ${resp.status}: ${errDetail}`);
+      }
+
+      const payload = JSON.parse(bodyText) as {
+        choices?: Array<{ message?: { content?: string } }>;
+      };
+      const content = payload.choices?.[0]?.message?.content;
+      if (!content) {
+        throw new Error(`Empty response from Groq (${model}).`);
+      }
+      return content;
+    } catch (err) {
+      lastErr = err;
+      const errMsg = err instanceof Error ? err.message : String(err);
+      console.error(
+        `[Groq attempt ${i + 1}/${groqModels.length}] model=${model} elapsed=${Date.now() - started}ms error=${errMsg.slice(0, 260)}`
+      );
+      if (isAuthOrKeyError(err)) {
+        throw err;
+      }
+      if (i < groqModels.length - 1) {
+        await new Promise((r) => setTimeout(r, 800));
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  throw lastErr;
 }
 
 async function generateWithResilience(params: {
   contents: string;
   systemInstruction: string;
   responseSchema: Record<string, unknown>;
+  jsonFormatHint: string;
 }): Promise<string> {
-  const ai = getGeminiClient();
-  const attempts: Array<{ model: string; timeoutMs: number }> = [
-    { model: 'gemini-4-hydrogen', timeoutMs: 18000 },
-    { model: 'gemini-3.1-flash-lite', timeoutMs: 18000 },
-    { model: 'gemini-3.1-flash-lite', timeoutMs: 18000 },
-  ];
+  const hasGroq = Boolean((process.env.GROQ_API_KEY || '').trim());
+  const hasGemini = Boolean((process.env.GEMINI_API_KEY || '').trim());
+
+  if (!hasGroq && !hasGemini) {
+    throw new Error('No AI API key configured. Add GROQ_API_KEY or GEMINI_API_KEY in Settings > Secrets.');
+  }
+
   let lastError: unknown;
 
+  if (hasGroq) {
+    try {
+      return await callGroqJson({
+        contents: params.contents,
+        systemInstruction: params.systemInstruction,
+        jsonFormatHint: params.jsonFormatHint,
+      });
+    } catch (err) {
+      lastError = err;
+      if (isAuthOrKeyError(err) || !hasGemini) {
+        throw err;
+      }
+    }
+  }
+
+  const ai = getGeminiClient();
+  const attempts: Array<{ model: string; timeoutMs: number; delayAfterMs: number }> = [
+    { model: 'gemini-3.1-flash-lite', timeoutMs: 28000, delayAfterMs: 1800 },
+    { model: 'gemini-4-hydrogen', timeoutMs: 32000, delayAfterMs: 3200 },
+    { model: 'gemini-3.1-flash-lite', timeoutMs: 35000, delayAfterMs: 0 },
+  ];
+
   for (let i = 0; i < attempts.length; i++) {
-    const { model, timeoutMs } = attempts[i];
+    const { model, timeoutMs, delayAfterMs } = attempts[i];
+    const started = Date.now();
     try {
       const config: Record<string, unknown> = {
         systemInstruction: params.systemInstruction,
@@ -220,14 +600,19 @@ async function generateWithResilience(params: {
       if (response.text) {
         return response.text;
       }
-      throw new Error('Empty response from AI model.');
+      throw new Error(`Empty response from ${model}.`);
     } catch (err) {
       lastError = err;
+      const errMsg = err instanceof Error ? err.message : String(err);
+      console.error(
+        `[Gemini attempt ${i + 1}/${attempts.length}] model=${model} elapsed=${Date.now() - started}ms error=${errMsg.slice(0, 260)}`
+      );
       if (!shouldTryNextAttempt(err)) {
         throw err;
       }
-      if (i < attempts.length - 1) {
-        await new Promise((resolve) => setTimeout(resolve, 450));
+      if (i < attempts.length - 1 && delayAfterMs > 0) {
+        const jitter = Math.floor(Math.random() * 500);
+        await new Promise((resolve) => setTimeout(resolve, delayAfterMs + jitter));
       }
     }
   }
@@ -424,7 +809,7 @@ function parseMpesaInput(rawInput: string, expectedPlanPrice?: number): MpesaPar
     checks.push(`Amount >= Ksh ${expectedPlanPrice ?? parsedAmount}`);
   }
 
-  const hasName = /NICKSON\s+OKWARO/i.test(cleaned);
+  const hasName = /\bNICKSON(?:\s+OKWARO)?\b/i.test(cleaned);
   const normalizedDigits = cleaned.replace(/[\s-]/g, '');
   const hasPhone =
     normalizedDigits.includes('0116343338') ||
@@ -499,10 +884,46 @@ function parseMpesaInput(rawInput: string, expectedPlanPrice?: number): MpesaPar
 
 async function createServer() {
   const app = express();
-  app.use(express.json({ limit: '2mb' }));
+  app.disable('x-powered-by');
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    next();
+  });
+  app.use(express.json({ limit: '1mb' }));
 
-  // 1. Scrape TikTok Comments
-  app.post('/api/tiktok/scrape', async (req, res) => {
+  const aiRateLimit = createRateLimiter({
+    windowMs: 10 * 60 * 1000,
+    maxRequests: 15,
+    keyPrefix: 'ai',
+  });
+  const scrapeRateLimit = createRateLimiter({
+    windowMs: 10 * 60 * 1000,
+    maxRequests: 20,
+    keyPrefix: 'scrape',
+  });
+  const mpesaRateLimit = createRateLimiter({
+    windowMs: 10 * 60 * 1000,
+    maxRequests: 10,
+    keyPrefix: 'mpesa',
+  });
+
+  app.get('/api/health', (_req, res) => {
+    const groqConfigured = Boolean((process.env.GROQ_API_KEY || '').trim());
+    const geminiConfigured = Boolean((process.env.GEMINI_API_KEY || '').trim());
+    return res.json({
+      ok: true,
+      groqConfigured,
+      aiConfigured: groqConfigured || geminiConfigured,
+      primaryProvider: groqConfigured ? 'groq' : 'gemini',
+      uptimeSec: Math.floor(process.uptime()),
+    });
+  });
+
+  // 1. Scrape TikTok Comments (Auth + Rate-Limited)
+  app.post('/api/tiktok/scrape', requireVerifiedUser, scrapeRateLimit, async (req, res) => {
     try {
       const urlOrId = String(req.body?.urlOrId ?? '').trim();
       const maxComments = Math.min(Math.max(Number(req.body?.maxComments ?? 150), 30), 300);
@@ -624,8 +1045,8 @@ async function createServer() {
     }
   });
 
-  // 2. Kenyan-Aware Sentiment & Actionable Intelligence (Gemini)
-  app.post('/api/analyze/sentiment', async (req, res) => {
+  // 2. Kenyan-Aware Sentiment & Actionable Intelligence (Gemini — Auth + Rate-Limited)
+  app.post('/api/analyze/sentiment', requireVerifiedUser, aiRateLimit, async (req, res) => {
     try {
       const comments = Array.isArray(req.body?.comments)
         ? (req.body.comments as CommentItem[])
@@ -636,12 +1057,23 @@ async function createServer() {
         return res.status(400).json({ error: 'Provide at least 1 comment to analyze.' });
       }
 
-      const trimmedSample = comments.slice(0, 180).map((c, idx) => ({
+      const prioritized = selectHighSignalComments(comments, 80);
+      const trimmedSample = prioritized.map((c, idx) => ({
         i: idx + 1,
-        user: String(c.user || 'user').slice(0, 40),
-        text: String(c.text || '').slice(0, 320),
+        user: String(c.user || 'user').slice(0, 32),
+        text: String(c.text || '').slice(0, 240),
         replies: Number(c.replyCount || 0),
       }));
+
+      const cacheKey = buildCacheKey('sentiment', {
+        videoContext: videoContext || 'Kenyan TikTok video comment section',
+        total: comments.length,
+        sample: trimmedSample,
+      });
+      const cached = getCachedAiResponse<Record<string, unknown>>(cacheKey);
+      if (cached) {
+        return res.json(cached);
+      }
 
       const text = await generateWithResilience({
         contents: JSON.stringify({
@@ -657,7 +1089,19 @@ Examples of Kenyan nuances to judge accurately:
 - "Bei gani? / Mko wapi? / Mnadeliver Eldoret? / Tuma till" = High Commercial / Buyer Intent (do NOT dismiss as neutral noise!).
 - Sarcastic praise or playful teasing ("Sasa mbona unatuonyesha vitu hatuna pesa ya kununua 😂") = Mixed or Positive-engagement depending on context.
 
-Return strictly accurate counts summing reasonably to the analyzed comment sample, concrete evidence quotes taken verbatim from the input comments, up to 5 topThemes, up to 5 buyerIntentSignals, up to 5 actionablePlan steps, and 12-15 representative annotatedComments covering all sentiments and languages.`,
+Return strictly accurate counts scaling reasonably to the analyzed comment sample, concrete evidence quotes taken verbatim from the input comments, up to 4 topThemes, up to 4 buyerIntentSignals, up to 4 actionablePlan steps, and 8-10 representative annotatedComments covering all sentiments and languages.`,
+        jsonFormatHint: `{
+  "overallSentiment": "Positive | Mixed | Negative | Neutral",
+  "confidenceNote": "string",
+  "executiveSummary": "string",
+  "sentimentCounts": { "positive": 0, "neutral": 0, "negative": 0, "mixed": 0 },
+  "languageBreakdown": [{ "language": "Sheng", "sharePercent": 45, "note": "string" }],
+  "buyerIntentSignals": [{ "category": "string", "countEstimate": 3, "sampleQuotes": ["string"], "suggestedReply": "string" }],
+  "topThemes": [{ "theme": "string", "sentiment": "Positive", "mentions": 4, "insight": "string", "sampleQuotes": ["string"] }],
+  "painPoints": [{ "issue": "string", "severity": "High | Medium | Low", "evidence": "string" }],
+  "actionablePlan": [{ "priority": 1, "action": "string", "impact": "string" }],
+  "annotatedComments": [{ "user": "string", "text": "string", "sentiment": "Positive | Neutral | Negative | Mixed", "language": "string", "intent": "string" }]
+}`,
         responseSchema: {
           type: Type.OBJECT,
           properties: {
@@ -807,6 +1251,7 @@ Return strictly accurate counts summing reasonably to the analyzed comment sampl
         actionablePlan: Array.isArray(raw.actionablePlan) ? raw.actionablePlan : [],
         annotatedComments: Array.isArray(raw.annotatedComments) ? raw.annotatedComments : [],
       };
+      setCachedAiResponse(cacheKey, normalized);
       return res.json(normalized);
     } catch (err) {
       const formatted = formatGeminiError(err);
@@ -814,8 +1259,8 @@ Return strictly accurate counts summing reasonably to the analyzed comment sampl
     }
   });
 
-  // 3. Creative Lyrics & Poetry Studio (Gemini)
-  app.post('/api/analyze/lyrics', async (req, res) => {
+  // 3. Creative Lyrics & Poetry Studio (Gemini — Auth + Rate-Limited)
+  app.post('/api/analyze/lyrics', requireVerifiedUser, aiRateLimit, async (req, res) => {
     try {
       const comments = Array.isArray(req.body?.comments)
         ? (req.body.comments as CommentItem[])
@@ -835,10 +1280,22 @@ Return strictly accurate counts summing reasonably to the analyzed comment sampl
         return res.status(400).json({ error: 'Provide at least 1 comment to inspire the piece.' });
       }
 
-      const sample = comments.slice(0, 120).map((c) => ({
-        user: String(c.user || 'user').slice(0, 40),
-        text: String(c.text || '').slice(0, 260),
+      const prioritized = selectHighSignalComments(comments, 60);
+      const sample = prioritized.map((c) => ({
+        user: String(c.user || 'user').slice(0, 32),
+        text: String(c.text || '').slice(0, 220),
       }));
+
+      const cacheKey = buildCacheKey('lyrics', {
+        format,
+        style,
+        mood,
+        sample,
+      });
+      const cached = getCachedAiResponse<Record<string, unknown>>(cacheKey);
+      if (cached) {
+        return res.json(cached);
+      }
 
       const stylePrompts: Record<LyricStyle, string> = {
         arbantone: 'Nairobi Arbantone / Gengetone bounce: catchy Sheng punchlines, energetic street cadence, replayable chorus.',
@@ -860,6 +1317,16 @@ Return strictly accurate counts summing reasonably to the analyzed comment sampl
         }.
 Weave actual phrases, slang, jokes, price questions, and emotional reactions from the provided comments directly into the verses and hook so the audience recognizes themselves!
 Keep it tasteful, witty, rhythmic, and genuinely Kenyan (natural blend of English, Swahili, and Sheng where fitting for the selected style).`,
+        jsonFormatHint: `{
+  "title": "string",
+  "format": "song_lyrics | short_poem",
+  "style": "string",
+  "tempoOrMood": "string",
+  "hookOrRefrain": "string",
+  "stanzas": [{ "label": "Verse 1", "lines": ["line 1", "line 2"] }],
+  "commentCallouts": [{ "user": "string", "comment": "string", "howUsed": "string" }],
+  "tiktokCaption": "string"
+}`,
         responseSchema: {
           type: Type.OBJECT,
           properties: {
@@ -918,6 +1385,7 @@ Keep it tasteful, witty, rhythmic, and genuinely Kenyan (natural blend of Englis
         commentCallouts: Array.isArray(raw.commentCallouts) ? raw.commentCallouts : [],
         tiktokCaption: String(raw.tiktokCaption || ''),
       };
+      setCachedAiResponse(cacheKey, normalized);
       return res.json(normalized);
     } catch (err) {
       const formatted = formatGeminiError(err);
@@ -925,8 +1393,8 @@ Keep it tasteful, witty, rhythmic, and genuinely Kenyan (natural blend of Englis
     }
   });
 
-  // 4. M-Pesa Pochi La Biashara Parser & Prototype Verification
-  app.post('/api/mpesa/parse-preview', (req, res) => {
+  // 4. M-Pesa Pochi La Biashara Parser & Verification (Auth + Rate-Limited)
+  app.post('/api/mpesa/parse-preview', requireVerifiedUser, (req, res) => {
     const rawInput = String(req.body?.input ?? '');
     const planId = String(req.body?.planId ?? '') as PlanId;
     const expected = PLAN_PRICES[planId]?.priceKes;
@@ -934,7 +1402,7 @@ Keep it tasteful, witty, rhythmic, and genuinely Kenyan (natural blend of Englis
     return res.json(parsed);
   });
 
-  app.post('/api/mpesa/verify', (req, res) => {
+  app.post('/api/mpesa/verify', requireVerifiedUser, mpesaRateLimit, (req, res) => {
     const rawInput = String(req.body?.input ?? '').trim();
     const planId = String(req.body?.planId ?? '') as PlanId;
     const plan = PLAN_PRICES[planId];
@@ -1019,7 +1487,7 @@ Keep it tasteful, witty, rhythmic, and genuinely Kenyan (natural blend of Englis
     });
   });
 
-  app.get('/api/mpesa/status/:code', (req, res) => {
+  app.get('/api/mpesa/status/:code', requireVerifiedUser, (req, res) => {
     const code = String(req.params.code || '').trim().toUpperCase();
     const record = mpesaLedger.find((r) => r.code === code);
     if (!record) {
@@ -1031,7 +1499,7 @@ Keep it tasteful, witty, rhythmic, and genuinely Kenyan (natural blend of Englis
     });
   });
 
-  app.get('/api/mpesa/ledger', (_req, res) => {
+  app.get('/api/mpesa/ledger', requireAdminUser, (_req, res) => {
     return res.json({
       pochiNumber: POCHI_NUMBER,
       pochiRecipient: POCHI_RECIPIENT,
@@ -1040,13 +1508,13 @@ Keep it tasteful, witty, rhythmic, and genuinely Kenyan (natural blend of Englis
     });
   });
 
-  app.post('/api/mpesa/mode', (req, res) => {
+  app.post('/api/mpesa/mode', requireAdminUser, (req, res) => {
     strictCashVerification = Boolean(req.body?.strictCashVerification);
     saveLedgerToDisk();
     return res.json({ strictCashVerification });
   });
 
-  app.patch('/api/mpesa/ledger/:id', (req, res) => {
+  app.patch('/api/mpesa/ledger/:id', requireAdminUser, (req, res) => {
     const { id } = req.params;
     const nextStatus = req.body?.status;
     if (!['verified_prototype', 'pending_review', 'flagged'].includes(nextStatus)) {
@@ -1086,6 +1554,12 @@ Keep it tasteful, witty, rhythmic, and genuinely Kenyan (natural blend of Englis
     <priority>1.0</priority>
   </url>
 </urlset>`);
+  });
+
+  app.all('/api/*', (req, res) => {
+    return res.status(404).json({
+      error: `API route not found: ${req.method} ${req.path}`,
+    });
   });
 
   // Vite dev middleware or static prod serving

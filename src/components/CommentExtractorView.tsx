@@ -7,10 +7,13 @@ import {
   Link2,
   Loader2,
   Search,
+  ShieldCheck,
   Sparkles,
   Upload,
 } from 'lucide-react';
 import type { CommentItem } from '../types';
+import { authFetch, parseApiResponse } from '../utils/authFetch';
+import { maskCommentHandles } from '../utils/workspaceStore';
 import {
   downloadCommentsCsv,
   downloadJson,
@@ -23,6 +26,8 @@ interface CommentExtractorViewProps {
   remainingLabel: string;
   canRun: boolean;
   isSignedIn: boolean;
+  anonymizeHandles: boolean;
+  onToggleAnonymize: (next: boolean) => void;
   onSetComments: (comments: CommentItem[], sourceLabel: string) => void;
   onConsumeTrial: () => Promise<void> | void;
   onOpenPricing: () => void;
@@ -37,6 +42,8 @@ export const CommentExtractorView: React.FC<CommentExtractorViewProps> = ({
   remainingLabel,
   canRun,
   isSignedIn,
+  anonymizeHandles,
+  onToggleAnonymize,
   onSetComments,
   onConsumeTrial,
   onOpenPricing,
@@ -75,14 +82,24 @@ export const CommentExtractorView: React.FC<CommentExtractorViewProps> = ({
 
     setLoading(true);
     try {
-      const resp = await fetch('/api/tiktok/scrape', {
+      const resp = await authFetch('/api/tiktok/scrape', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ urlOrId: urlOrId.trim(), maxComments }),
       });
-      const data = await resp.json();
-      if (!resp.ok) {
-        setErrorMsg(data.error || 'Could not extract comments from that link.');
+      const { data, parseFailed, isCookieCheckRedirect, isHtmlResponse } =
+        await parseApiResponse(resp);
+      if (isCookieCheckRedirect || isHtmlResponse) {
+        setErrorMsg(
+          'Your preview iframe session cookie expired (__cookie_check). Open the app in a full browser tab or refresh the page and retry.'
+        );
+        return;
+      }
+      if (!resp.ok || parseFailed) {
+        setErrorMsg(
+          typeof data.error === 'string'
+            ? data.error
+            : 'Could not extract comments from that link.'
+        );
         return;
       }
 
@@ -134,7 +151,11 @@ export const CommentExtractorView: React.FC<CommentExtractorViewProps> = ({
     e.target.value = '';
   };
 
-  const filteredComments = comments.filter((c) => {
+  const displayComments = anonymizeHandles
+    ? maskCommentHandles(comments)
+    : comments;
+
+  const filteredComments = displayComments.filter((c) => {
     if (!searchQuery.trim()) return true;
     const q = searchQuery.toLowerCase();
     return (
@@ -213,7 +234,7 @@ export const CommentExtractorView: React.FC<CommentExtractorViewProps> = ({
         {inputMode === 'url' ? (
           <form onSubmit={handleExtract} className="mt-5 space-y-4">
             <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
-              <div className="lg:col-span-7">
+              <div className="lg:col-span-6">
                 <label
                   htmlFor="tiktok-url"
                   className="block text-xs font-medium text-slate-700 mb-1.5"
@@ -233,7 +254,7 @@ export const CommentExtractorView: React.FC<CommentExtractorViewProps> = ({
                 </div>
               </div>
 
-              <div className="lg:col-span-2">
+              <div className="lg:col-span-3">
                 <label
                   htmlFor="max-comments"
                   className="block text-xs font-medium text-slate-700 mb-1.5"
@@ -362,6 +383,18 @@ export const CommentExtractorView: React.FC<CommentExtractorViewProps> = ({
           <div className="flex flex-wrap items-center gap-2">
             {comments.length > 0 && (
               <>
+                <button
+                  type="button"
+                  onClick={() => onToggleAnonymize(!anonymizeHandles)}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border whitespace-nowrap shrink-0 transition-colors ${
+                    anonymizeHandles
+                      ? 'bg-[#0B0B0F] text-[#25F4EE] border-[#0B0B0F]'
+                      : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                  }`}
+                >
+                  <ShieldCheck className="w-3.5 h-3.5" />
+                  {anonymizeHandles ? 'Handles Masked' : 'Mask @handles'}
+                </button>
                 <div className="relative">
                   <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                   <input
@@ -374,7 +407,7 @@ export const CommentExtractorView: React.FC<CommentExtractorViewProps> = ({
                 </div>
                 <button
                   type="button"
-                  onClick={() => downloadCommentsCsv(comments, 'maoni_tiktok')}
+                  onClick={() => downloadCommentsCsv(displayComments, 'maoni_tiktok')}
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 whitespace-nowrap shrink-0"
                 >
                   <FileSpreadsheet className="w-3.5 h-3.5" />
@@ -384,7 +417,7 @@ export const CommentExtractorView: React.FC<CommentExtractorViewProps> = ({
                   type="button"
                   onClick={() =>
                     downloadJson(
-                      { source: sourceLabel, count: comments.length, comments },
+                      { source: sourceLabel, count: displayComments.length, comments: displayComments },
                       `maoni_comments_${Date.now()}.json`
                     )
                   }

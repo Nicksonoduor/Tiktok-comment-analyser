@@ -19,6 +19,7 @@ import {
   X,
 } from 'lucide-react';
 import { auth, googleProvider } from './firebase';
+import { authFetch } from './utils/authFetch';
 import type {
   AccessTokenRecord,
   CommentItem,
@@ -30,14 +31,12 @@ import type {
   ToolId,
   UserWorkspaceState,
 } from './types';
-import {
-  POCHI_DETAILS,
-  SAMPLE_KENYAN_COMMENTS,
-} from './data/sampleKenyanComments';
+import { SAMPLE_KENYAN_COMMENTS } from './data/sampleKenyanComments';
 import {
   adminUpdateClaimAndToken,
   canRunToolWithWorkspace,
   consumeToolCreditOrTrial,
+  deleteAllUserSavedReports,
   deleteUserSavedReport,
   fetchAccessTokenByCode,
   fetchBillingMode,
@@ -92,7 +91,8 @@ export default function App() {
     []
   );
   const [savedReports, setSavedReports] = useState<SavedReportRecord[]>([]);
-  const [strictCashVerification, setStrictCashVerification] = useState(false);
+  const [strictCashVerification, setStrictCashVerification] = useState(true);
+  const [anonymizeHandles, setAnonymizeHandles] = useState(true);
 
   const [comments, setComments] = useState<CommentItem[]>([]);
   const [sourceLabel, setSourceLabel] = useState<string>('');
@@ -184,13 +184,17 @@ export default function App() {
     );
   };
 
+  const adminUser = isVerifiedAdmin(user);
+
   const handleConsumeTrial = async (tool: ToolId) => {
     if (!user || !workspace) return;
+    if (adminUser) return;
     const res = await consumeToolCreditOrTrial(
       user.uid,
       tool,
       workspace,
-      activeToken
+      activeToken,
+      adminUser
     );
     setWorkspace(res.workspace);
     setActiveToken(res.activeToken);
@@ -260,9 +264,8 @@ export default function App() {
     await setAdminBillingMode(user.uid, next);
     setStrictCashVerification(next);
     try {
-      await fetch('/api/mpesa/mode', {
+      await authFetch('/api/mpesa/mode', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ strictCashVerification: next }),
       });
     } catch {
@@ -342,16 +345,28 @@ export default function App() {
     setSavedReports((prev) => prev.filter((r) => r.id !== id));
   };
 
+  const handleDeleteAllSavedReports = async () => {
+    if (!user) return;
+    await deleteAllUserSavedReports(user.uid);
+    setSavedReports([]);
+  };
+
   const selectTab = (tab: ActiveTab) => {
     setActiveTab(tab);
     setMobileMenuOpen(false);
   };
 
-  const adminUser = isVerifiedAdmin(user);
   const tokenActive = isTokenUsable(activeToken);
 
+  const maskEmail = (email?: string | null) => {
+    if (!email || !email.includes('@')) return 'Private Session';
+    const [local, domain] = email.split('@');
+    if (local.length <= 2) return `${local[0] || '*'}***@${domain}`;
+    return `${local.slice(0, 2)}***@${domain}`;
+  };
+
   const sidebarContent = (
-    <div className="flex flex-col h-full justify-between p-5 bg-[#0B0B0F] text-white">
+    <div className="flex flex-col h-full justify-between p-5 pb-20 lg:pb-5 overflow-y-auto bg-[#0B0B0F] text-white">
       <div className="space-y-6">
         <div>
           <div className="flex items-center gap-2">
@@ -388,7 +403,7 @@ export default function App() {
                 activeTab === 'extractor' ? 'text-[#FE2C55]' : 'text-[#25F4EE]'
               }`}
             >
-              {getWorkspaceToolLabel(workspace, activeToken, 'extractor')}
+              {getWorkspaceToolLabel(workspace, activeToken, 'extractor', adminUser)}
             </span>
           </button>
 
@@ -410,7 +425,7 @@ export default function App() {
                 activeTab === 'sentiment' ? 'text-[#FE2C55]' : 'text-[#25F4EE]'
               }`}
             >
-              {getWorkspaceToolLabel(workspace, activeToken, 'sentiment')}
+              {getWorkspaceToolLabel(workspace, activeToken, 'sentiment', adminUser)}
             </span>
           </button>
 
@@ -432,7 +447,7 @@ export default function App() {
                 activeTab === 'lyrics' ? 'text-[#FE2C55]' : 'text-[#25F4EE]'
               }`}
             >
-              {getWorkspaceToolLabel(workspace, activeToken, 'lyrics')}
+              {getWorkspaceToolLabel(workspace, activeToken, 'lyrics', adminUser)}
             </span>
           </button>
 
@@ -474,7 +489,9 @@ export default function App() {
               Tokens &amp; M-Pesa
             </span>
             <span className="font-mono text-[11px] shrink-0 text-[#25F4EE]">
-              {tokenActive && activeToken
+              {adminUser
+                ? 'Unlimited'
+                : tokenActive && activeToken
                 ? `${activeToken.creditsRemaining} left`
                 : 'KES 10–50'}
             </span>
@@ -515,19 +532,17 @@ export default function App() {
         )}
 
         <div className="text-[11px] text-slate-400">
-          Pochi:{' '}
-          <span className="font-mono text-white">{POCHI_DETAILS.number}</span>
-          <div>{POCHI_DETAILS.recipient}</div>
+          M-Pesa Pochi Checkout · Private &amp; Verified
         </div>
 
         {user ? (
           <div className="flex items-center justify-between gap-2 pt-2 border-t border-white/10">
             <div className="min-w-0">
               <div className="text-xs font-medium text-white truncate">
-                {user.displayName || 'Creator'}
+                {user.displayName?.split(' ')[0] || 'Creator'}
               </div>
               <div className="text-[11px] text-slate-400 truncate">
-                {user.email}
+                {maskEmail(user.email)}
               </div>
             </div>
             <button
@@ -562,7 +577,7 @@ export default function App() {
 
       {/* Mobile Drawer */}
       {mobileMenuOpen && (
-        <div className="fixed inset-0 z-50 lg:hidden flex">
+        <div className="fixed inset-0 z-[60] lg:hidden flex">
           <div
             className="fixed inset-0 bg-black/50"
             onClick={() => setMobileMenuOpen(false)}
@@ -572,7 +587,7 @@ export default function App() {
               type="button"
               onClick={() => setMobileMenuOpen(false)}
               aria-label="Close navigation"
-              className="absolute top-4 right-4 p-1.5 text-slate-400 hover:text-white"
+              className="absolute top-4 right-4 z-20 p-1.5 text-slate-400 hover:text-white"
             >
               <X className="w-5 h-5" />
             </button>
@@ -604,15 +619,27 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
-            {tokenActive && activeToken && (
+            {adminUser ? (
               <button
                 type="button"
-                onClick={() => selectTab('pricing')}
+                onClick={() => selectTab('ledger')}
                 className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-mono font-semibold text-[#0B0B0F] bg-[#25F4EE]/30 border border-[#25F4EE] rounded-lg whitespace-nowrap shrink-0"
               >
                 <KeyRound className="w-3.5 h-3.5" />
-                {activeToken.creditsRemaining}/{activeToken.creditsTotal}
+                Owner Unlimited
               </button>
+            ) : (
+              tokenActive &&
+              activeToken && (
+                <button
+                  type="button"
+                  onClick={() => selectTab('pricing')}
+                  className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-mono font-semibold text-[#0B0B0F] bg-[#25F4EE]/30 border border-[#25F4EE] rounded-lg whitespace-nowrap shrink-0"
+                >
+                  <KeyRound className="w-3.5 h-3.5" />
+                  {activeToken.creditsRemaining}/{activeToken.creditsTotal}
+                </button>
+              )
             )}
 
             {!user && authReady && (
@@ -628,10 +655,10 @@ export default function App() {
 
             <button
               type="button"
-              onClick={() => selectTab('pricing')}
+              onClick={() => selectTab(adminUser ? 'ledger' : 'pricing')}
               className="min-h-[38px] px-3.5 py-1.5 text-xs font-semibold text-white bg-[#FE2C55] rounded-lg hover:bg-[#E02449] transition-colors whitespace-nowrap shrink-0"
             >
-              {tokenActive ? 'Add Token' : 'KES 10–50'}
+              {adminUser ? 'Admin Ledger' : tokenActive ? 'Add Token' : 'KES 10–50'}
             </button>
           </div>
         </header>
@@ -672,14 +699,18 @@ export default function App() {
               remainingLabel={getWorkspaceToolLabel(
                 workspace,
                 activeToken,
-                'extractor'
+                'extractor',
+                adminUser
               )}
               canRun={canRunToolWithWorkspace(
                 workspace,
                 activeToken,
-                'extractor'
+                'extractor',
+                adminUser
               )}
               isSignedIn={Boolean(user)}
+              anonymizeHandles={anonymizeHandles}
+              onToggleAnonymize={setAnonymizeHandles}
               onSetComments={handleSetComments}
               onConsumeTrial={() => handleConsumeTrial('extractor')}
               onOpenPricing={() => selectTab('pricing')}
@@ -696,14 +727,18 @@ export default function App() {
               remainingLabel={getWorkspaceToolLabel(
                 workspace,
                 activeToken,
-                'sentiment'
+                'sentiment',
+                adminUser
               )}
               canRun={canRunToolWithWorkspace(
                 workspace,
                 activeToken,
-                'sentiment'
+                'sentiment',
+                adminUser
               )}
               isSignedIn={Boolean(user)}
+              anonymizeHandles={anonymizeHandles}
+              onToggleAnonymize={setAnonymizeHandles}
               result={sentimentResult}
               onResult={setSentimentResult}
               onConsumeTrial={() => handleConsumeTrial('sentiment')}
@@ -721,10 +756,18 @@ export default function App() {
               remainingLabel={getWorkspaceToolLabel(
                 workspace,
                 activeToken,
-                'lyrics'
+                'lyrics',
+                adminUser
               )}
-              canRun={canRunToolWithWorkspace(workspace, activeToken, 'lyrics')}
+              canRun={canRunToolWithWorkspace(
+                workspace,
+                activeToken,
+                'lyrics',
+                adminUser
+              )}
               isSignedIn={Boolean(user)}
+              anonymizeHandles={anonymizeHandles}
+              onToggleAnonymize={setAnonymizeHandles}
               result={lyricsResult}
               onResult={setLyricsResult}
               onConsumeTrial={() => handleConsumeTrial('lyrics')}
@@ -738,8 +781,10 @@ export default function App() {
           {activeTab === 'saved' && (
             <SavedReportsView
               reports={savedReports}
+              isSignedIn={Boolean(user)}
               onOpenReport={handleOpenSavedReport}
               onDeleteReport={handleDeleteSavedReport}
+              onDeleteAllReports={handleDeleteAllSavedReports}
             />
           )}
 
@@ -749,6 +794,7 @@ export default function App() {
               activeToken={activeToken}
               userTokens={userTokens}
               isSignedIn={Boolean(user)}
+              isAdmin={adminUser}
               strictCashVerification={strictCashVerification}
               onSubmitMpesaClaim={handleSubmitMpesaClaim}
               onRedeemTokenCode={handleRedeemTokenCode}
