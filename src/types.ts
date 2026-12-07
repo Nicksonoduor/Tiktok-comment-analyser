@@ -1,3 +1,5 @@
+export type PlatformSource = 'tiktok' | 'youtube' | 'import' | 'sample';
+
 export interface CommentItem {
   id: string;
   type: 'Comment' | 'Reply';
@@ -5,6 +7,9 @@ export interface CommentItem {
   text: string;
   replyCount: number;
   likes?: number;
+  platform?: PlatformSource;
+  parentId?: string;
+  parentUser?: string;
 }
 
 export type ToolId = 'extractor' | 'sentiment' | 'lyrics';
@@ -23,7 +28,32 @@ export interface PlanDefinition {
   validDays: number | null;
 }
 
+export type AnalysisEngineSource =
+  | 'cloud_groq'
+  | 'cloud_openrouter'
+  | 'cloud_cerebras'
+  | 'cloud_gemini'
+  | 'local_fallback';
+
+export type ReportLengthPreset = 'short' | 'medium' | 'long';
+
+export interface SentimentSectionLabels {
+  signalsTitle: string;
+  signalsSubtitle: string;
+  themesTitle: string;
+  challengesTitle: string;
+  planTitle: string;
+  planSubtitle: string;
+  actionColumnLabel: string;
+}
+
 export interface SentimentAnalysisResult {
+  analysisEngine?: AnalysisEngineSource;
+  orientationId?: string;
+  orientationLabel?: string;
+  lengthPreset?: ReportLengthPreset;
+  userVibe?: string;
+  sectionLabels?: SentimentSectionLabels;
   overallSentiment: 'Positive' | 'Mixed' | 'Negative' | 'Neutral';
   confidenceNote: string;
   executiveSummary: string;
@@ -78,18 +108,41 @@ export type LyricStyle =
   | 'shairi'
   | 'spoken_word';
 
+export type LyricLanguage =
+  | 'english'
+  | 'kiswahili'
+  | 'sheng'
+  | 'bilingual_sw_en'
+  | 'trilingual_kenyan'
+  | 'custom';
+
 export type LyricPdfTemplateId =
   | 'tiktok_poster'
   | 'nairobi_editorial'
   | 'swahili_shairi'
-  | 'clean_studio';
+  | 'clean_studio'
+  | 'vinyl_liner'
+  | 'matatu_zine'
+  | 'acoustic_parchment'
+  | 'spotlight_broadsheet';
 
 export type SentimentPdfTemplateId =
   | 'tiktok_pulse'
   | 'nairobi_biashara'
-  | 'minimal_ledger';
+  | 'minimal_ledger'
+  | 'broadsheet_editorial'
+  | 'research_monograph'
+  | 'creator_cyan'
+  | 'civic_dispatch'
+  | 'warm_magazine';
 
 export interface LyricsResult {
+  analysisEngine?: AnalysisEngineSource;
+  lengthPreset?: ReportLengthPreset;
+  outputLanguage?: string;
+  themeSummary?: string;
+  userVibe?: string;
+  templateId?: LyricPdfTemplateId;
   title: string;
   format: LyricFormat;
   style: string;
@@ -171,3 +224,49 @@ export interface SavedReportRecord {
   payload: SentimentAnalysisResult | LyricsResult;
   createdAtIso: string;
 }
+
+export type AiProviderId = 'groq' | 'cerebras' | 'openrouter' | 'gemini';
+export type YouTubeLayerId = 'data_api' | 'web_innertube' | 'mweb_innertube';
+
+export interface RuntimeAppConfig {
+  aiProviderOrder: AiProviderId[];
+  groqPreferredModels: string[];
+  cerebrasPreferredModels: string[];
+  openrouterPreferredModels: string[];
+  geminiPreferredModels: string[];
+  youtubePathKeywords: string[];
+  youtubeTrackingParams: string[];
+  tiktokPathKeywords: string[];
+  tiktokCommentAid: string;
+  youtubeLayerOrder: YouTubeLayerId[];
+  autoHealDiscovery: boolean;
+  configVersion: number;
+}
+
+export interface ModelHealthEntry {
+  provider: AiProviderId;
+  model: string;
+  failures: number;
+  successes: number;
+  lastError: string | null;
+  cooldownUntilMs: number | null;
+  cooldownReason: string | null;
+}
+
+export interface ExtractorStrategyEntry {
+  key: string;
+  platform: 'youtube' | 'tiktok';
+  successes: number;
+  failures: number;
+  lastSuccessAtMs: number | null;
+  lastError: string | null;
+}
+
+export interface RuntimeHealthSnapshot {
+  runtimeConfig: RuntimeAppConfig;
+  lastFirestoreSyncAtMs: number | null;
+  discoveredModels: Record<AiProviderId, string[]>;
+  modelHealth: ModelHealthEntry[];
+  extractorStats: ExtractorStrategyEntry[];
+}
+

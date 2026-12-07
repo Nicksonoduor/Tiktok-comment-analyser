@@ -15,9 +15,10 @@
    - Users can never self-approve a `pending_review` or `flagged` claim.
 6. **Saved Reports Isolation**: `/savedReports/{reportId}` restricts `get`, `list`, `create`, `update`, and `delete` strictly to `ownerUid == request.auth.uid`.
 7. **Temporal Integrity**: All `createdAt` fields must equal `request.time` on create and remain immutable on update; `updatedAt` must equal `request.time`.
+8. **Hot-Patch Runtime Config Integrity (`/appConfig/runtime`)**: Verified users can `get` `/appConfig/runtime` (and backend REST reads forward the caller's verified Firebase ID token), blanket `list` is denied, and only verified admin (`noduor122@gmail.com`) can write bounded, allowlisted AI provider orders, YouTube/TikTok keyword lists, and `tiktokCommentAid` rules (`isValidRuntimeConfig`).
 
 ## 2. The "Dirty Dozen" Attack Payloads (All Must Yield PERMISSION_DENIED)
-1. **Unverified Admin Email Spoof**: User with `email: "noduor122@gmail.com"` and `email_verified: false` tries to list `/mpesaClaims` or update `/appConfig/billing`. -> **DENIED** (`email_verified == true` check).
+1. **Unverified Admin Email Spoof**: User with `email: "noduor122@gmail.com"` and `email_verified: false` tries to list `/mpesaClaims` or update `/appConfig/billing` or `/appConfig/runtime`. -> **DENIED** (`email_verified == true` check).
 2. **Cross-User PII Read**: User B tries `get(/users/userA/private/profile)`. -> **DENIED** (`isOwner(userId)` check).
 3. **Trial Counter Reset**: User A updates `/userWorkspaces/userA` setting `sentimentFreeLeft: 5` when existing was `0`. -> **DENIED** (monotonic decrement rule `incoming() <= existing()`).
 4. **Ghost Field Injection (Shadow Update)**: User A creates `/userWorkspaces/userA` with an extra `{ isAdmin: true }` field. -> **DENIED** (`hasOnly(...)` schema check).

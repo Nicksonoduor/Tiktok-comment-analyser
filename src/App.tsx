@@ -19,13 +19,15 @@ import {
   X,
 } from 'lucide-react';
 import { auth, googleProvider } from './firebase';
-import { authFetch } from './utils/authFetch';
+import { authFetch, buildProxyHtmlMessage, parseApiResponse } from './utils/authFetch';
 import type {
   AccessTokenRecord,
   CommentItem,
   LyricsResult,
   MpesaTransactionRecord,
   PlanId,
+  RuntimeAppConfig,
+  RuntimeHealthSnapshot,
   SavedReportRecord,
   SentimentAnalysisResult,
   ToolId,
@@ -36,10 +38,12 @@ import {
   adminUpdateClaimAndToken,
   canRunToolWithWorkspace,
   consumeToolCreditOrTrial,
+  DEFAULT_RUNTIME_CONFIG,
   deleteAllUserSavedReports,
   deleteUserSavedReport,
   fetchAccessTokenByCode,
   fetchBillingMode,
+  fetchRuntimeConfig,
   fetchUserOrAdminClaims,
   fetchUserSavedReports,
   fetchUserTokens,
@@ -48,6 +52,7 @@ import {
   isVerifiedAdmin,
   linkTokenToWorkspace,
   persistMpesaClaimAndToken,
+  saveAdminRuntimeConfig,
   saveUserReport,
   setAdminBillingMode,
   syncUserProfileAndWorkspace,
@@ -99,6 +104,10 @@ export default function App() {
   const [sentimentResult, setSentimentResult] =
     useState<SentimentAnalysisResult | null>(null);
   const [lyricsResult, setLyricsResult] = useState<LyricsResult | null>(null);
+  const [runtimeHealth, setRuntimeHealth] =
+    useState<RuntimeHealthSnapshot | null>(null);
+  const [runtimeLoading, setRuntimeLoading] = useState(false);
+  const [runtimeNotice, setRuntimeNotice] = useState<string | null>(null);
 
   const loadUserData = useCallback(async (currentUser: User) => {
     const ws = await syncUserProfileAndWorkspace(currentUser);
@@ -122,6 +131,35 @@ export default function App() {
       setActiveToken(linked);
     } else {
       setActiveToken(null);
+    }
+
+    if (isVerifiedAdmin(currentUser)) {
+      const fsRuntime = await fetchRuntimeConfig();
+      if (fsRuntime) {
+        setRuntimeHealth((prev) => ({
+          runtimeConfig: fsRuntime,
+          lastFirestoreSyncAtMs: prev?.lastFirestoreSyncAtMs ?? Date.now(),
+          discoveredModels: prev?.discoveredModels ?? {
+            groq: [],
+            cerebras: [],
+            openrouter: [],
+            gemini: [],
+          },
+          modelHealth: prev?.modelHealth ?? [],
+          extractorStats: prev?.extractorStats ?? [],
+        }));
+      }
+      try {
+        const resp = await authFetch('/api/admin/runtime-health?sync=1', {
+          method: 'GET',
+        });
+        const parsed = await parseApiResponse(resp);
+        if (resp.ok && !parsed.parseFailed && !parsed.isHtmlResponse) {
+          setRuntimeHealth(parsed.data as unknown as RuntimeHealthSnapshot);
+        }
+      } catch {
+        // Non-fatal if preview backend is temporarily offline
+      }
     }
   }, []);
 
@@ -148,6 +186,8 @@ export default function App() {
         setComments([]);
         setSentimentResult(null);
         setLyricsResult(null);
+        setRuntimeHealth(null);
+        setRuntimeNotice(null);
       }
     });
     return () => unsub();
@@ -170,9 +210,27 @@ export default function App() {
     await signOut(auth);
   };
 
-  const handleSetComments = (next: CommentItem[], label: string) => {
-    setComments(next);
-    setSourceLabel(label);
+  const handleSetComments = (
+    next: CommentItem[],
+    label: string,
+    mode: 'replace' | 'blend' = 'replace'
+  ) => {
+    if (mode === 'blend' && comments.length > 0 && next.length > 0) {
+      const seen = new Set(
+        comments.map((c) => `${c.platform || 'social'}:${c.id}:${c.text}`)
+      );
+      const additions = next.filter(
+        (c) => !seen.has(`${c.platform || 'social'}:${c.id}:${c.text}`)
+      );
+      const merged = [...comments, ...additions];
+      setComments(merged);
+      setSourceLabel(
+        sourceLabel ? `${sourceLabel} + ${label}` : label
+      );
+    } else {
+      setComments(next);
+      setSourceLabel(label);
+    }
     setSentimentResult(null);
     setLyricsResult(null);
   };
@@ -180,7 +238,8 @@ export default function App() {
   const handleLoadSample = () => {
     handleSetComments(
       SAMPLE_KENYAN_COMMENTS,
-      'Kenyan Streetwear Drop (Sample)'
+      'Kenyan Streetwear Drop (Sample)',
+      'replace'
     );
   };
 
@@ -283,12 +342,126 @@ export default function App() {
     await loadUserData(user);
   };
 
+  const handleRefreshRuntimeHealth = async (discoverFresh = false) => {
+    if (!user || !isVerifiedAdmin(user)) return;
+    setRuntimeLoading(true);
+    setRuntimeNotice(null);
+    try {
+      const resp = await authFetch(
+        `/api/admin/runtime-health?sync=1${discoverFresh ? '&refresh=1' : ''}`,
+        { method: 'GET' }
+      );
+      const parsed = await parseApiResponse(resp);
+      if (parsed.isHtmlResponse || parsed.isCookieCheckRedirect) {
+        setRuntimeNotice(
+          buildProxyHtmlMessage({
+            isCookieCheckRedirect: parsed.isCookieCheckRedirect,
+            status: resp.status,
+            htmlTitle: parsed.htmlTitle,
+          })
+        );
+        return;
+      }
+      if (!resp.ok || parsed.parseFailed) {
+        setRuntimeNotice(
+          String(parsed.data.error || `Failed to refresh discovery (HTTP ${resp.status}).`)
+        );
+        return;
+      }
+      setRuntimeHealth(parsed.data as unknown as RuntimeHealthSnapshot);
+      setRuntimeNotice(
+        discoverFresh
+          ? 'Live AI models discovered and synced.'
+          : 'Runtime health snapshot refreshed.'
+      );
+    } catch (err) {
+      setRuntimeNotice(
+        err instanceof Error ? err.message : 'Failed to refresh runtime health.'
+      );
+    } finally {
+      setRuntimeLoading(false);
+    }
+  };
+
+  const handleSaveRuntimeConfig = async (nextConfig: RuntimeAppConfig) => {
+    if (!user || !isVerifiedAdmin(user)) return;
+    setRuntimeLoading(true);
+    setRuntimeNotice(null);
+    try {
+      const saved = await saveAdminRuntimeConfig(user.uid, nextConfig);
+      const resp = await authFetch('/api/admin/runtime-config', {
+        method: 'POST',
+        body: JSON.stringify({ runtimeConfig: saved }),
+      });
+      const parsed = await parseApiResponse(resp);
+      if (resp.ok && !parsed.parseFailed && !parsed.isHtmlResponse && parsed.data.snapshot) {
+        setRuntimeHealth(parsed.data.snapshot as RuntimeHealthSnapshot);
+      } else {
+        setRuntimeHealth((prev) => ({
+          runtimeConfig: saved,
+          lastFirestoreSyncAtMs: Date.now(),
+          discoveredModels: prev?.discoveredModels ?? {
+            groq: [],
+            cerebras: [],
+            openrouter: [],
+            gemini: [],
+          },
+          modelHealth: prev?.modelHealth ?? [],
+          extractorStats: prev?.extractorStats ?? [],
+        }));
+      }
+      setRuntimeNotice(
+        `Saved Runtime Rules v${saved.configVersion} to Firestore & live server.`
+      );
+    } catch (err) {
+      setRuntimeNotice(
+        err instanceof Error ? err.message : 'Could not save runtime rules.'
+      );
+    } finally {
+      setRuntimeLoading(false);
+    }
+  };
+
+  const handleClearCooldowns = async () => {
+    if (!user || !isVerifiedAdmin(user)) return;
+    setRuntimeLoading(true);
+    setRuntimeNotice(null);
+    try {
+      const resp = await authFetch('/api/admin/clear-cooldowns', { method: 'POST' });
+      const parsed = await parseApiResponse(resp);
+      if (parsed.isHtmlResponse || parsed.isCookieCheckRedirect) {
+        setRuntimeNotice(
+          buildProxyHtmlMessage({
+            isCookieCheckRedirect: parsed.isCookieCheckRedirect,
+            status: resp.status,
+            htmlTitle: parsed.htmlTitle,
+          })
+        );
+        return;
+      }
+      if (!resp.ok || parsed.parseFailed) {
+        setRuntimeNotice(
+          String(parsed.data.error || `Failed to reset cooldowns (HTTP ${resp.status}).`)
+        );
+        return;
+      }
+      setRuntimeHealth(parsed.data as unknown as RuntimeHealthSnapshot);
+      setRuntimeNotice('Cleared all model cooldowns and extractor failure counters.');
+    } catch (err) {
+      setRuntimeNotice(
+        err instanceof Error ? err.message : 'Failed to clear cooldowns.'
+      );
+    } finally {
+      setRuntimeLoading(false);
+    }
+  };
+
   const handleSaveSentiment = async (res: SentimentAnalysisResult) => {
     if (!user) return;
     const id = await saveUserReport({
       uid: user.uid,
       kind: 'sentiment',
-      title: `${res.overallSentiment} Sentiment — ${sourceLabel || 'TikTok Thread'}`,
+      title: `${res.overallSentiment} Sentiment — ${sourceLabel || 'Comment Thread'}`,
       sourceLabel,
       payload: res,
     });
@@ -297,7 +470,7 @@ export default function App() {
         id,
         ownerUid: user.uid,
         kind: 'sentiment',
-        title: `${res.overallSentiment} Sentiment — ${sourceLabel || 'TikTok Thread'}`,
+        title: `${res.overallSentiment} Sentiment — ${sourceLabel || 'Comment Thread'}`,
         sourceLabel,
         payload: res,
         createdAtIso: new Date().toISOString(),
@@ -376,7 +549,7 @@ export default function App() {
             </span>
           </div>
           <p className="mt-1 text-xs text-slate-400">
-            Kenya TikTok Intelligence
+            TikTok &amp; YouTube Intelligence
           </p>
         </div>
 
@@ -812,6 +985,27 @@ export default function App() {
               onToggleStrictMode={handleToggleStrictMode}
               onRefresh={() => (user ? loadUserData(user) : Promise.resolve())}
               onUpdateStatus={handleUpdateLedgerStatus}
+              runtimeHealth={
+                adminUser
+                  ? runtimeHealth ?? {
+                      runtimeConfig: DEFAULT_RUNTIME_CONFIG,
+                      lastFirestoreSyncAtMs: null,
+                      discoveredModels: {
+                        groq: [],
+                        cerebras: [],
+                        openrouter: [],
+                        gemini: [],
+                      },
+                      modelHealth: [],
+                      extractorStats: [],
+                    }
+                  : null
+              }
+              runtimeLoading={runtimeLoading}
+              runtimeNotice={runtimeNotice}
+              onRefreshRuntimeHealth={handleRefreshRuntimeHealth}
+              onSaveRuntimeConfig={handleSaveRuntimeConfig}
+              onClearCooldowns={handleClearCooldowns}
             />
           )}
         </main>

@@ -242,6 +242,73 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidStringList(items, maxItems, maxLen) {
+      return items is list
+        && items.size() >= 1
+        && items.size() <= maxItems
+        && items[0] is string
+        && items[0].size() >= 1
+        && items[0].size() <= maxLen;
+    }
+
+    function isValidRuntimeConfig(data) {
+      return data.keys().hasAll([
+          'aiProviderOrder',
+          'groqPreferredModels',
+          'cerebrasPreferredModels',
+          'openrouterPreferredModels',
+          'geminiPreferredModels',
+          'youtubePathKeywords',
+          'youtubeTrackingParams',
+          'tiktokPathKeywords',
+          'tiktokCommentAid',
+          'youtubeLayerOrder',
+          'autoHealDiscovery',
+          'configVersion',
+          'updatedByUid',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'aiProviderOrder',
+          'groqPreferredModels',
+          'cerebrasPreferredModels',
+          'openrouterPreferredModels',
+          'geminiPreferredModels',
+          'youtubePathKeywords',
+          'youtubeTrackingParams',
+          'tiktokPathKeywords',
+          'tiktokCommentAid',
+          'youtubeLayerOrder',
+          'autoHealDiscovery',
+          'configVersion',
+          'updatedByUid',
+          'updatedAt'
+        ])
+        && isValidStringList(data.aiProviderOrder, 4, 24)
+        && data.aiProviderOrder.hasOnly(['groq', 'cerebras', 'openrouter', 'gemini'])
+        && isValidStringList(data.groqPreferredModels, 12, 80)
+        && isValidStringList(data.cerebrasPreferredModels, 12, 80)
+        && isValidStringList(data.openrouterPreferredModels, 12, 80)
+        && isValidStringList(data.geminiPreferredModels, 12, 80)
+        && isValidStringList(data.youtubePathKeywords, 12, 24)
+        && isValidStringList(data.youtubeTrackingParams, 30, 32)
+        && isValidStringList(data.tiktokPathKeywords, 12, 24)
+        && data.tiktokCommentAid is string
+        && data.tiktokCommentAid.size() >= 1
+        && data.tiktokCommentAid.size() <= 16
+        && data.tiktokCommentAid.matches('^[0-9]{1,16}$')
+        && isValidStringList(data.youtubeLayerOrder, 3, 24)
+        && data.youtubeLayerOrder.hasOnly(['data_api', 'web_innertube', 'mweb_innertube'])
+        && data.autoHealDiscovery is bool
+        && data.configVersion is int
+        && data.configVersion >= 1
+        && data.configVersion <= 1000000
+        && data.updatedByUid is string
+        && data.updatedByUid.size() >= 1
+        && data.updatedByUid.size() <= 128
+        && data.updatedAt is timestamp;
+    }
+
     // --- Collection Rules ---
 
     // 1. Isolated PII Profile (Split Collection)
@@ -433,13 +500,23 @@ service cloud.firestore {
         && existing().ownerUid == request.auth.uid;
     }
 
-    // 7. Billing Mode Config (Default strict unless admin explicitly turns on Prototype Mode)
-    match /appConfig/{configId} {
-      allow get: if isValidId(configId) && isVerifiedUser();
+    // 7A. Billing Mode Config (Default strict unless admin explicitly turns on Prototype Mode)
+    match /appConfig/billing {
+      allow get: if isVerifiedUser();
       allow list: if false;
-      allow create, update: if isValidId(configId)
-        && isAdmin()
+      allow create, update: if isAdmin()
         && isValidAppConfig(incoming())
+        && incoming().updatedByUid == request.auth.uid
+        && incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    // 7B. Hot-Patch Runtime Auto-Heal Config (Admin writes, verified users/backend read)
+    match /appConfig/runtime {
+      allow get: if isVerifiedUser();
+      allow list: if false;
+      allow create, update: if isAdmin()
+        && isValidRuntimeConfig(incoming())
         && incoming().updatedByUid == request.auth.uid
         && incoming().updatedAt == request.time;
       allow delete: if false;

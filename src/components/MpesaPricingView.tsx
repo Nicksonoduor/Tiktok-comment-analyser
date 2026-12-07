@@ -19,7 +19,11 @@ import type {
   UserWorkspaceState,
 } from '../types';
 import { POCHI_DETAILS, PRICING_PLANS } from '../data/sampleKenyanComments';
-import { authFetch } from '../utils/authFetch';
+import {
+  authFetch,
+  buildProxyHtmlMessage,
+  parseApiResponse,
+} from '../utils/authFetch';
 import { getWorkspaceToolLabel, isTokenUsable } from '../utils/workspaceStore';
 
 interface MpesaPricingViewProps {
@@ -67,6 +71,7 @@ export const MpesaPricingView: React.FC<MpesaPricingViewProps> = ({
   const [redeeming, setRedeeming] = useState(false);
   const [checkingStatus, setCheckingStatus] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [needsFullTab, setNeedsFullTab] = useState(false);
   const [tokenMessage, setTokenMessage] = useState<string | null>(null);
   const [successInfo, setSuccessInfo] = useState<{
     code: string;
@@ -94,9 +99,9 @@ export const MpesaPricingView: React.FC<MpesaPricingViewProps> = ({
           method: 'POST',
           body: JSON.stringify({ input: trimmed, planId: selectedPlanId }),
         });
-        if (resp.ok) {
-          const data = (await resp.json()) as MpesaParsedDetails;
-          setParsedPreview(data);
+        const parsed = await parseApiResponse(resp);
+        if (resp.ok && !parsed.parseFailed && !parsed.isHtmlResponse) {
+          setParsedPreview(parsed.data as unknown as MpesaParsedDetails);
         }
       } catch {
         // Ignore transient preview errors
@@ -141,6 +146,7 @@ export const MpesaPricingView: React.FC<MpesaPricingViewProps> = ({
   const handleVerify = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
+    setNeedsFullTab(false);
     setSuccessInfo(null);
     setPendingRecord(null);
 
@@ -164,9 +170,32 @@ export const MpesaPricingView: React.FC<MpesaPricingViewProps> = ({
           planId: selectedPlanId,
         }),
       });
-      const data = await resp.json();
-      if (!resp.ok) {
-        setErrorMsg(data.error || 'Could not verify that M-Pesa submission.');
+      const {
+        data,
+        parseFailed,
+        isCookieCheckRedirect,
+        isHtmlResponse,
+        htmlTitle,
+      } = await parseApiResponse(resp);
+
+      if (isCookieCheckRedirect || isHtmlResponse) {
+        setNeedsFullTab(true);
+        setErrorMsg(
+          buildProxyHtmlMessage({
+            isCookieCheckRedirect,
+            status: resp.status,
+            htmlTitle,
+          })
+        );
+        return;
+      }
+
+      if (!resp.ok || parseFailed) {
+        setErrorMsg(
+          typeof data.error === 'string' && data.error
+            ? data.error
+            : 'Could not verify that M-Pesa submission.'
+        );
         return;
       }
 
@@ -624,9 +653,21 @@ export const MpesaPricingView: React.FC<MpesaPricingViewProps> = ({
             )}
 
             {errorMsg && (
-              <div className="flex items-start gap-2 p-3 bg-rose-50 border border-rose-200 rounded-lg text-xs text-rose-900">
-                <AlertCircle className="w-4 h-4 text-[#FE2C55] shrink-0 mt-0.5" />
-                <span>{errorMsg}</span>
+              <div className="flex flex-col gap-2 p-3 bg-rose-50 border border-rose-200 rounded-lg text-xs text-rose-900 sm:flex-row sm:items-center sm:justify-between">
+                <div className="flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 text-[#FE2C55] shrink-0 mt-0.5" />
+                  <span>{errorMsg}</span>
+                </div>
+                {needsFullTab && typeof window !== 'undefined' && (
+                  <a
+                    href={window.location.href}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="px-3 py-1.5 text-xs font-semibold text-white bg-[#0B0B0F] rounded-md hover:bg-slate-800 whitespace-nowrap shrink-0 self-start sm:self-auto"
+                  >
+                    Open in Full Tab
+                  </a>
+                )}
               </div>
             )}
 

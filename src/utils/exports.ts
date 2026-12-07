@@ -1,8 +1,10 @@
+import { getDefaultSectionLabels, getOrientationById } from '../data/reportOrientations';
 import type {
   CommentItem,
   LyricsResult,
   SentimentAnalysisResult,
 } from '../types';
+import { formatEngineLabel } from './authFetch';
 
 function triggerDownload(content: string, filename: string, mimeType: string): void {
   const blob = new Blob([content], { type: mimeType });
@@ -25,14 +27,18 @@ function escapeCsvCell(value: string | number): string {
 }
 
 export function downloadCommentsCsv(comments: CommentItem[], slug = 'maoni_comments'): void {
-  const header = ['Type', 'User', 'Text', 'Reply_Count', 'Likes'].join(',');
+  const header = ['Platform', 'Type', 'User', 'Parent_User', 'Text', 'Reply_Count', 'Likes', 'Comment_ID', 'Parent_ID'].join(',');
   const rows = comments.map((c) =>
     [
+      escapeCsvCell(c.platform || 'tiktok'),
       escapeCsvCell(c.type),
       escapeCsvCell(c.user),
+      escapeCsvCell(c.parentUser || ''),
       escapeCsvCell(c.text),
       escapeCsvCell(c.replyCount),
       escapeCsvCell(c.likes ?? 0),
+      escapeCsvCell(c.id),
+      escapeCsvCell(c.parentId || ''),
     ].join(',')
   );
   // UTF-8 BOM ensures Excel opens emojis and Kiswahili/Sheng cleanly
@@ -61,9 +67,17 @@ export function buildSentimentMarkdown(
     (counts.mixed ?? 0);
   const pct = (n: number) => (total > 0 ? Math.round((n / total) * 100) : 0);
 
+  const engineLabel = formatEngineLabel(result.analysisEngine);
+  const labels = result.sectionLabels ?? getDefaultSectionLabels(result.orientationId);
+  const orientationLabel =
+    result.orientationLabel || getOrientationById(result.orientationId).label;
+
   const lines: string[] = [
-    `# Maoni Pulse — Kenyan Sentiment & Actionable Report`,
+    `# Maoni Pulse — ${orientationLabel} Report`,
     `Source: ${sourceLabel}`,
+    `Focus: ${orientationLabel}${result.lengthPreset ? ` · Length: ${result.lengthPreset}` : ''}`,
+    ...(result.userVibe?.trim() ? [`Direction / Vibe: ${result.userVibe.trim()}`] : []),
+    `Engine: ${engineLabel}`,
     `Generated: ${new Date().toLocaleString('en-KE')}`,
     `Overall Sentiment: **${result.overallSentiment ?? 'Mixed'}**`,
     ``,
@@ -83,30 +97,30 @@ export function buildSentimentMarkdown(
       (l) => `- **${l.language} (${l.sharePercent}%)**: ${l.note}`
     ),
     ``,
-    `## Buyer & Commercial Intent Signals`,
+    `## ${labels.signalsTitle}`,
     ...((result.buyerIntentSignals ?? []).length
       ? (result.buyerIntentSignals ?? []).flatMap((b) => [
           `### ${b.category} (~${b.countEstimate} mentions)`,
-          `- Suggested Reply: ${b.suggestedReply}`,
+          `- ${labels.actionColumnLabel}: ${b.suggestedReply}`,
           ...(b.sampleQuotes ?? []).map((q) => `  - "${q}"`),
           ``,
         ])
-      : ['- No direct purchase inquiries detected in this thread.', '']),
-    `## Top Themes`,
+      : ['- No standout signals detected in this thread.', '']),
+    `## ${labels.themesTitle}`,
     ...(result.topThemes ?? []).flatMap((t) => [
       `### ${t.theme} (${t.sentiment}, ${t.mentions} mentions)`,
       `${t.insight}`,
       ...(t.sampleQuotes ?? []).map((q) => `- "${q}"`),
       ``,
     ]),
-    `## Pain Points & Objections`,
+    `## ${labels.challengesTitle}`,
     ...((result.painPoints ?? []).length
       ? (result.painPoints ?? []).map(
           (p) => `- **[${p.severity}] ${p.issue}**: ${p.evidence}`
         )
-      : ['- No significant complaints detected.']),
+      : ['- No major points of friction detected.']),
     ``,
-    `## Actionable Next Steps`,
+    `## ${labels.planTitle}`,
     ...(result.actionablePlan ?? []).map(
       (a) => `${a.priority}. **${a.action}** — _Expected impact:_ ${a.impact}`
     ),
@@ -145,6 +159,10 @@ export function downloadSentimentWordDoc(
     (counts.negative ?? 0) +
     (counts.mixed ?? 0);
 
+  const labels = result.sectionLabels ?? getDefaultSectionLabels(result.orientationId);
+  const orientationLabel =
+    result.orientationLabel || getOrientationById(result.orientationId).label;
+
   const html = `<!DOCTYPE html>
 <html>
 <head>
@@ -161,8 +179,15 @@ export function downloadSentimentWordDoc(
 </style>
 </head>
 <body>
-  <h1>Maoni Pulse — Kenyan Sentiment &amp; Actionable Report</h1>
-  <p class="meta">Source: ${esc(sourceLabel)} &middot; Overall Sentiment: <strong>${esc(result.overallSentiment ?? 'Mixed')}</strong> &middot; Generated ${esc(new Date().toLocaleString('en-KE'))}</p>
+  <h1>Maoni Pulse — ${esc(orientationLabel)} Report</h1>
+  <p class="meta">Source: ${esc(sourceLabel)} &middot; Focus: ${esc(orientationLabel)}${
+    result.lengthPreset ? ` &middot; Length: ${esc(result.lengthPreset)}` : ''
+  } &middot; Overall Sentiment: <strong>${esc(result.overallSentiment ?? 'Mixed')}</strong> &middot; Generated ${esc(new Date().toLocaleString('en-KE'))}</p>
+  ${
+    result.userVibe?.trim()
+      ? `<p class="meta"><strong>User Direction / Vibe:</strong> ${esc(result.userVibe.trim())}</p>`
+      : ''
+  }
   <h2>Executive Summary</h2>
   <p>${esc(result.executiveSummary ?? '')}</p>
   <p><em>${esc(result.confidenceNote ?? '')}</em></p>
@@ -174,9 +199,9 @@ export function downloadSentimentWordDoc(
     <tr><td>Mixed / Sarcastic</td><td>${counts.mixed ?? 0}</td></tr>
     <tr><td>Negative</td><td>${counts.negative ?? 0}</td></tr>
   </table>
-  <h2>Buyer &amp; Commercial Intent</h2>
+  <h2>${esc(labels.signalsTitle)}</h2>
   <table>
-    <tr><th>Category</th><th>Est. Mentions</th><th>Sample Quote</th><th>Suggested Action/Reply</th></tr>
+    <tr><th>Category</th><th>Est. Mentions</th><th>Sample Quote</th><th>${esc(labels.actionColumnLabel)}</th></tr>
     ${(result.buyerIntentSignals ?? [])
       .map(
         (b) =>
@@ -186,7 +211,25 @@ export function downloadSentimentWordDoc(
       )
       .join('')}
   </table>
-  <h2>Actionable Recommendations</h2>
+  <h2>${esc(labels.themesTitle)}</h2>
+  <ul>
+    ${(result.topThemes ?? [])
+      .map(
+        (t) =>
+          `<li><strong>${esc(t.theme)} (${esc(t.sentiment)}, ${t.mentions} mentions):</strong> ${esc(t.insight)}</li>`
+      )
+      .join('')}
+  </ul>
+  <h2>${esc(labels.challengesTitle)}</h2>
+  <ul>
+    ${(result.painPoints ?? [])
+      .map(
+        (p) =>
+          `<li><strong>[${esc(p.severity)}] ${esc(p.issue)}:</strong> ${esc(p.evidence)}</li>`
+      )
+      .join('')}
+  </ul>
+  <h2>${esc(labels.planTitle)}</h2>
   <ol>
     ${(result.actionablePlan ?? [])
       .map(
@@ -203,9 +246,22 @@ export function downloadSentimentWordDoc(
 
 export function downloadLyricsText(lyrics: LyricsResult, asMarkdown = false): void {
   const title = lyrics.title || 'Maoni Freestyle';
+  const engineLabel = formatEngineLabel(lyrics.analysisEngine);
+  const lengthPart = lyrics.lengthPreset ? ` · ${lyrics.lengthPreset} length` : '';
+  const langPart = lyrics.outputLanguage ? ` · ${lyrics.outputLanguage}` : '';
+  const vibePart =
+    lyrics.userVibe && lyrics.userVibe.trim() && lyrics.userVibe.trim() !== lyrics.tempoOrMood
+      ? [`Vibe / Direction: ${lyrics.userVibe.trim()}`]
+      : [];
+  const themePart =
+    lyrics.themeSummary && lyrics.themeSummary.trim()
+      ? [`Theme Summary: ${lyrics.themeSummary.trim()}`]
+      : [];
   const lines: string[] = [
     asMarkdown ? `# ${title}` : title.toUpperCase(),
-    `${lyrics.format === 'song_lyrics' ? 'Song Lyrics' : 'Short Poem'} · ${lyrics.style ?? ''} · ${lyrics.tempoOrMood ?? ''}`,
+    `${lyrics.format === 'song_lyrics' ? 'Song Lyrics' : 'Short Poem'} · ${lyrics.style ?? ''}${langPart} · ${lyrics.tempoOrMood ?? ''}${lengthPart} · ${engineLabel}`,
+    ...themePart,
+    ...vibePart,
     ``,
     asMarkdown ? `## Hook / Refrain` : `HOOK / REFRAIN:`,
     lyrics.hookOrRefrain ?? '',
@@ -215,7 +271,7 @@ export function downloadLyricsText(lyrics: LyricsResult, asMarkdown = false): vo
       ...(s.lines ?? []),
       ``,
     ]),
-    asMarkdown ? `## TikTok Part-2 Caption` : `TIKTOK CAPTION:`,
+    asMarkdown ? `## Social Part-2 Caption` : `SOCIAL CAPTION:`,
     lyrics.tiktokCaption ?? '',
   ];
   const ext = asMarkdown ? 'md' : 'txt';
@@ -239,22 +295,66 @@ export function parseImportedComments(rawText: string): CommentItem[] {
   if (isCsv) {
     const parsed: CommentItem[] = [];
     const headers = parseCsvRow(lines[0]).map((h) => h.trim().toLowerCase());
-    const userIdx = headers.findIndex((h) => h.includes('user'));
+    const platformIdx = headers.findIndex((h) => h.includes('platform') || h.includes('source'));
+    const userIdx = headers.findIndex((h) => h === 'user' || h === 'username' || (h.includes('user') && !h.includes('parent')));
+    const parentUserIdx = headers.findIndex((h) => h.includes('parent_user') || h.includes('reply_to'));
     const textIdx = headers.findIndex((h) => h.includes('text') || h.includes('comment'));
-    const typeIdx = headers.findIndex((h) => h.includes('type'));
-    const replyIdx = headers.findIndex((h) => h.includes('reply'));
+    const typeIdx = headers.findIndex((h) => h === 'type');
+    const replyIdx = headers.findIndex((h) => h.includes('reply_count') || h === 'replies');
+    const likesIdx = headers.findIndex((h) => h.includes('like'));
+    const idIdx = headers.findIndex((h) => h === 'comment_id' || h === 'id');
+    const parentIdIdx = headers.findIndex((h) => h.includes('parent_id'));
+
+    let lastHead: CommentItem | null = null;
+    const replyCountByParent = new Map<string, number>();
 
     for (let i = 1; i < lines.length; i++) {
       const cells = parseCsvRow(lines[i]);
       const text = (textIdx >= 0 ? cells[textIdx] : cells[2] || cells[0] || '').trim();
       if (!text) continue;
-      parsed.push({
-        id: `csv_${i}`,
-        type: typeIdx >= 0 && cells[typeIdx]?.toLowerCase() === 'reply' ? 'Reply' : 'Comment',
-        user: (userIdx >= 0 ? cells[userIdx] : cells[1] || `user_${i}`).trim() || `user_${i}`,
-        text,
-        replyCount: replyIdx >= 0 ? Number(cells[replyIdx] || 0) || 0 : 0,
-      });
+      const rawPlatform = platformIdx >= 0 ? cells[platformIdx]?.trim().toLowerCase() : '';
+      const platform =
+        rawPlatform === 'youtube' || rawPlatform === 'tiktok' || rawPlatform === 'sample'
+          ? rawPlatform
+          : 'import';
+      const isReply = typeIdx >= 0 && cells[typeIdx]?.trim().toLowerCase() === 'reply';
+      const cid = (idIdx >= 0 ? cells[idIdx]?.trim() : '') || `csv_${i}`;
+      const explicitParentId = parentIdIdx >= 0 ? cells[parentIdIdx]?.trim() : '';
+      const explicitParentUser = parentUserIdx >= 0 ? cells[parentUserIdx]?.trim() : '';
+
+      if (isReply) {
+        const pid = explicitParentId || lastHead?.id;
+        if (pid) {
+          const seenForParent = replyCountByParent.get(pid) || 0;
+          if (seenForParent >= 10) continue;
+          replyCountByParent.set(pid, seenForParent + 1);
+        }
+        parsed.push({
+          id: cid,
+          type: 'Reply',
+          user: (userIdx >= 0 ? cells[userIdx] : cells[1] || `user_${i}`).trim() || `user_${i}`,
+          text,
+          replyCount: 0,
+          likes: likesIdx >= 0 ? Number(cells[likesIdx] || 0) || 0 : undefined,
+          platform,
+          ...(pid ? { parentId: pid } : {}),
+          ...(explicitParentUser || lastHead?.user
+            ? { parentUser: explicitParentUser || lastHead?.user }
+            : {}),
+        });
+      } else {
+        const head: CommentItem = {
+          id: cid,
+          type: 'Comment',
+          user: (userIdx >= 0 ? cells[userIdx] : cells[1] || `user_${i}`).trim() || `user_${i}`,
+          text,
+          replyCount: replyIdx >= 0 ? Number(cells[replyIdx] || 0) || 0 : 0,
+          likes: likesIdx >= 0 ? Number(cells[likesIdx] || 0) || 0 : undefined,
+          platform,
+        };
+        lastHead = head;
+        parsed.push(head);
+      }
     }
     return parsed;
   }
@@ -269,6 +369,7 @@ export function parseImportedComments(rawText: string): CommentItem[] {
         user: colonMatch[1],
         text: colonMatch[2].trim(),
         replyCount: 0,
+        platform: 'import',
       };
     }
     return {
@@ -277,6 +378,7 @@ export function parseImportedComments(rawText: string): CommentItem[] {
       user: `commenter_${idx + 1}`,
       text: line.trim(),
       replyCount: 0,
+      platform: 'import',
     };
   });
 }

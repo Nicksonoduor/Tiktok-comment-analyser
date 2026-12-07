@@ -21,14 +21,17 @@ import {
 import { PRICING_PLANS } from '../data/sampleKenyanComments';
 import type {
   AccessTokenRecord,
+  AiProviderId,
   CommentItem,
   LyricsResult,
   MpesaTransactionRecord,
   PlanId,
+  RuntimeAppConfig,
   SavedReportRecord,
   SentimentAnalysisResult,
   ToolId,
   UserWorkspaceState,
+  YouTubeLayerId,
 } from '../types';
 
 export function isVerifiedAdmin(user: User | null): boolean {
@@ -39,17 +42,23 @@ export function isVerifiedAdmin(user: User | null): boolean {
 export function maskCommentHandles(comments: CommentItem[]): CommentItem[] {
   const userMap = new Map<string, string>();
   let counter = 1;
-  return comments.map((c) => {
-    const key = c.user.toLowerCase();
+  const resolveAlias = (handle: string) => {
+    const key = handle.toLowerCase();
     let alias = userMap.get(key);
     if (!alias) {
       alias = `creator_${counter++}`;
       userMap.set(key, alias);
     }
+    return alias;
+  };
+  return comments.map((c) => {
+    const alias = resolveAlias(c.user);
+    const parentAlias = c.parentUser ? resolveAlias(c.parentUser) : undefined;
     const maskedText = c.text.replace(/@[a-zA-Z0-9._]{2,30}/g, '@member');
     return {
       ...c,
       user: alias,
+      ...(parentAlias ? { parentUser: parentAlias } : {}),
       text: maskedText,
     };
   });
@@ -540,6 +549,212 @@ export async function setAdminBillingMode(
       updatedByUid: uid,
       updatedAt: serverTimestamp(),
     });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export const DEFAULT_RUNTIME_CONFIG: RuntimeAppConfig = {
+  aiProviderOrder: ['groq', 'cerebras', 'openrouter', 'gemini'],
+  groqPreferredModels: [
+    'llama-3.3-70b-versatile',
+    'meta-llama/llama-4-scout-17b-16e-instruct',
+    'meta-llama/llama-4-maverick-17b-16e-instruct',
+    'openai/gpt-oss-120b',
+    'qwen/qwen3-32b',
+    'llama-3.1-8b-instant',
+    'openai/gpt-oss-20b',
+    'gemma2-9b-it',
+  ],
+  cerebrasPreferredModels: [
+    'llama-3.3-70b',
+    'qwen-3-32b',
+    'llama3.1-8b',
+    'gpt-oss-120b',
+  ],
+  openrouterPreferredModels: [
+    'openrouter/free',
+    'meta-llama/llama-3.3-70b-instruct:free',
+    'google/gemma-3-27b-it:free',
+    'qwen/qwen3-32b:free',
+  ],
+  geminiPreferredModels: [
+    'gemini-4-hydrogen',
+    'gemini-3.5-flash-lite',
+    'gemini-3.1-flash-lite',
+  ],
+  youtubePathKeywords: ['shorts', 'live', 'embed', 'v', 'e'],
+  youtubeTrackingParams: [
+    'si',
+    'pp',
+    'feature',
+    'ab_channel',
+    'fbclid',
+    'gclid',
+    'igsh',
+    'igshid',
+    'ref',
+    'mc_cid',
+    'mc_eid',
+  ],
+  tiktokPathKeywords: ['video', 'photo', 'v'],
+  tiktokCommentAid: '1988',
+  youtubeLayerOrder: ['data_api', 'web_innertube', 'mweb_innertube'],
+  autoHealDiscovery: true,
+  configVersion: 1,
+};
+
+const ALLOWED_PROVIDERS: AiProviderId[] = ['groq', 'cerebras', 'openrouter', 'gemini'];
+const ALLOWED_LAYERS: YouTubeLayerId[] = ['data_api', 'web_innertube', 'mweb_innertube'];
+const RETIRED_GEMINI_MODEL_RE =
+  /^(?:gemini-1(?:\.\d+)?|gemini-2\.0|gemini-2\.5-flash|gemini-3-flash-preview|gemini-pro$)/i;
+
+function sanitizeBoundedList(
+  raw: unknown,
+  pattern: RegExp,
+  maxItems: number,
+  fallback: string[],
+  lowercase = false
+): string[] {
+  if (!Array.isArray(raw)) return [...fallback];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    const clean = lowercase ? String(item ?? '').trim().toLowerCase() : String(item ?? '').trim();
+    if (!clean || !pattern.test(clean) || seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+    if (out.length >= maxItems) break;
+  }
+  return out.length > 0 ? out : [...fallback];
+}
+
+export function sanitizeRuntimeConfigForClient(
+  raw: Partial<RuntimeAppConfig> | null | undefined
+): RuntimeAppConfig {
+  const src = raw && typeof raw === 'object' ? raw : {};
+
+  const providerList = Array.isArray(src.aiProviderOrder)
+    ? Array.from(
+        new Set(
+          src.aiProviderOrder.filter((p): p is AiProviderId =>
+            ALLOWED_PROVIDERS.includes(p as AiProviderId)
+          )
+        )
+      ).slice(0, 4)
+    : [];
+
+  const layerList = Array.isArray(src.youtubeLayerOrder)
+    ? Array.from(
+        new Set(
+          src.youtubeLayerOrder.filter((l): l is YouTubeLayerId =>
+            ALLOWED_LAYERS.includes(l as YouTubeLayerId)
+          )
+        )
+      ).slice(0, 3)
+    : [];
+
+  const aidRaw = String(src.tiktokCommentAid ?? '').trim();
+  const tiktokCommentAid = /^[0-9]{1,16}$/.test(aidRaw)
+    ? aidRaw
+    : DEFAULT_RUNTIME_CONFIG.tiktokCommentAid;
+
+  const rawVersion = Math.trunc(Number(src.configVersion ?? 1));
+  const configVersion =
+    Number.isFinite(rawVersion) && rawVersion >= 1 && rawVersion <= 1_000_000
+      ? rawVersion
+      : DEFAULT_RUNTIME_CONFIG.configVersion;
+
+  const modelPattern = /^[a-zA-Z0-9._:/-]{2,80}$/;
+  const keywordPattern = /^[a-zA-Z0-9_-]{1,24}$/;
+  const paramPattern = /^[a-z0-9_.-]{1,32}$/;
+
+  const sanitizedGeminiModels = sanitizeBoundedList(
+    Array.isArray(src.geminiPreferredModels)
+      ? src.geminiPreferredModels.filter((m) => !RETIRED_GEMINI_MODEL_RE.test(String(m ?? '').trim()))
+      : src.geminiPreferredModels,
+    modelPattern,
+    12,
+    DEFAULT_RUNTIME_CONFIG.geminiPreferredModels
+  );
+
+  return {
+    aiProviderOrder:
+      providerList.length > 0 ? providerList : [...DEFAULT_RUNTIME_CONFIG.aiProviderOrder],
+    groqPreferredModels: sanitizeBoundedList(
+      src.groqPreferredModels,
+      modelPattern,
+      12,
+      DEFAULT_RUNTIME_CONFIG.groqPreferredModels
+    ),
+    cerebrasPreferredModels: sanitizeBoundedList(
+      src.cerebrasPreferredModels,
+      modelPattern,
+      12,
+      DEFAULT_RUNTIME_CONFIG.cerebrasPreferredModels
+    ),
+    openrouterPreferredModels: sanitizeBoundedList(
+      src.openrouterPreferredModels,
+      modelPattern,
+      12,
+      DEFAULT_RUNTIME_CONFIG.openrouterPreferredModels
+    ),
+    geminiPreferredModels: sanitizedGeminiModels,
+    youtubePathKeywords: sanitizeBoundedList(
+      src.youtubePathKeywords,
+      keywordPattern,
+      12,
+      DEFAULT_RUNTIME_CONFIG.youtubePathKeywords,
+      true
+    ),
+    youtubeTrackingParams: sanitizeBoundedList(
+      src.youtubeTrackingParams,
+      paramPattern,
+      30,
+      DEFAULT_RUNTIME_CONFIG.youtubeTrackingParams,
+      true
+    ),
+    tiktokPathKeywords: sanitizeBoundedList(
+      src.tiktokPathKeywords,
+      keywordPattern,
+      12,
+      DEFAULT_RUNTIME_CONFIG.tiktokPathKeywords,
+      true
+    ),
+    tiktokCommentAid,
+    youtubeLayerOrder:
+      layerList.length > 0 ? layerList : [...DEFAULT_RUNTIME_CONFIG.youtubeLayerOrder],
+    autoHealDiscovery:
+      typeof src.autoHealDiscovery === 'boolean'
+        ? src.autoHealDiscovery
+        : DEFAULT_RUNTIME_CONFIG.autoHealDiscovery,
+    configVersion,
+  };
+}
+
+export async function fetchRuntimeConfig(): Promise<RuntimeAppConfig | null> {
+  try {
+    const snap = await getDoc(doc(db, 'appConfig', 'runtime'));
+    if (!snap.exists()) return null;
+    return sanitizeRuntimeConfigForClient(snap.data() as Partial<RuntimeAppConfig>);
+  } catch {
+    return null;
+  }
+}
+
+export async function saveAdminRuntimeConfig(
+  uid: string,
+  nextConfig: RuntimeAppConfig
+): Promise<RuntimeAppConfig> {
+  const sanitized = sanitizeRuntimeConfigForClient(nextConfig);
+  const path = 'appConfig/runtime';
+  try {
+    await setDoc(doc(db, 'appConfig', 'runtime'), {
+      ...sanitized,
+      updatedByUid: uid,
+      updatedAt: serverTimestamp(),
+    });
+    return sanitized;
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
   }

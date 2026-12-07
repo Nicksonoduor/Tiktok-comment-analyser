@@ -178,6 +178,43 @@
       },
       "required": ["strictCashVerification", "updatedByUid", "updatedAt"]
     },
+    "RuntimeConfig": {
+      "title": "RuntimeConfig",
+      "description": "Admin-controlled hot-patch AI provider order, preferred model lists, URL extractor path rules, and auto-heal toggles.",
+      "type": "object",
+      "properties": {
+        "aiProviderOrder": { "type": "array" },
+        "groqPreferredModels": { "type": "array" },
+        "cerebrasPreferredModels": { "type": "array" },
+        "openrouterPreferredModels": { "type": "array" },
+        "geminiPreferredModels": { "type": "array" },
+        "youtubePathKeywords": { "type": "array" },
+        "youtubeTrackingParams": { "type": "array" },
+        "tiktokPathKeywords": { "type": "array" },
+        "tiktokCommentAid": { "type": "string", "minLength": 1, "maxLength": 16, "pattern": "^[0-9]{1,16}$" },
+        "youtubeLayerOrder": { "type": "array" },
+        "autoHealDiscovery": { "type": "boolean" },
+        "configVersion": { "type": "integer" },
+        "updatedByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "aiProviderOrder",
+        "groqPreferredModels",
+        "cerebrasPreferredModels",
+        "openrouterPreferredModels",
+        "geminiPreferredModels",
+        "youtubePathKeywords",
+        "youtubeTrackingParams",
+        "tiktokPathKeywords",
+        "tiktokCommentAid",
+        "youtubeLayerOrder",
+        "autoHealDiscovery",
+        "configVersion",
+        "updatedByUid",
+        "updatedAt"
+      ]
+    },
     "AdminDoc": {
       "title": "AdminDoc",
       "description": "Explicit admin allowlist entry.",
@@ -214,9 +251,13 @@
       "schema": { "$ref": "#/entities/SavedReport" },
       "description": "Saved sentiment analyses and lyrics/poems isolated per ownerUid."
     },
-    "/appConfig/{configId}": {
+    "/appConfig/billing": {
       "schema": { "$ref": "#/entities/AppConfig" },
       "description": "Global billing mode configuration managed by admin."
+    },
+    "/appConfig/runtime": {
+      "schema": { "$ref": "#/entities/RuntimeConfig" },
+      "description": "Hot-patch AI routing and TikTok/YouTube extraction rule overrides managed by admin."
     },
     "/admins/{uid}": {
       "schema": { "$ref": "#/entities/AdminDoc" },
